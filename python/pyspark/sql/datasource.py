@@ -21,6 +21,7 @@ from dataclasses import dataclass
 from typing import (
     TYPE_CHECKING,
     Any,
+    Dict,
     Iterable,
     Iterator,
     List,
@@ -1330,6 +1331,35 @@ class DataSourceLookupReader(ABC):
         ...             yield ordinal, row
         """
         ...
+
+    def currentMetricsValues(self) -> Dict[str, int]:
+        """
+        Returns the current values of the custom metrics of this copy of the reader.
+
+        The values are cumulative: each call returns the totals since the copy was created, not
+        the change since the last call. By default, it returns an empty dict.
+
+        .. versionadded:: 4.5.0
+
+        Returns
+        -------
+        dict
+            Metric names (str) mapped to their current values (int). Spark ignores a name that
+            the lookup join does not declare as a custom metric of the data source.
+
+        Notes
+        -----
+        This method runs on an executor, on the same copy as :meth:`lookup`. Spark calls it at
+        the end of each request, also when it stopped reading the results early, and never
+        while :meth:`lookup` runs. Spark shows the sum of the values of all copies and all
+        tasks. A value that is not an `int`, or is a `bool`, fails the task.
+
+        Examples
+        --------
+        >>> def currentMetricsValues(self):
+        ...     return {"backendCalls": self.calls}
+        """
+        return {}
 
     def close(self) -> None:
         """
