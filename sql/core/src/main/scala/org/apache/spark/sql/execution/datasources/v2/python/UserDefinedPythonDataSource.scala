@@ -130,9 +130,10 @@ case class UserDefinedPythonDataSource(dataSourceCls: PythonFunction) {
 
   /**
    * (Driver-side) Run Python process to plan a lookup: create the lookup reader, push the
-   * `filters` down to it, select the lookup predicates among the `candidates` and get the maximum
-   * number of parameter rows per request, in the order in which Spark calls a Scala connector.
-   * Returns the planned reader, pickled for the executors, and the planning decisions.
+   * `filters` down to it and select the lookup predicates among the `candidates`, in the order in
+   * which Spark calls a Scala connector. When the reader does not prune columns, this also
+   * finishes planning, as [[finishLookupPlanInPython]] does; otherwise the selection carries the
+   * reader for it.
    *
    * `filters` are the filters that [[PythonScanBuilder.pushFilters]] received, empty when filter
    * pushdown is disabled. `candidates` are the predicates that Spark offers to
@@ -142,12 +143,27 @@ case class UserDefinedPythonDataSource(dataSourceCls: PythonFunction) {
       pythonResult: PythonDataSourceCreationResult,
       schema: StructType,
       filters: Array[Filter],
-      candidates: Array[V2Predicate]): PythonDataSourceLookupPlan = {
+      candidates: Array[V2Predicate]): PythonDataSourceLookupSelection = {
     new UserDefinedPythonDataSourceLookupPlanRunner(
       createPythonFunction(pythonResult.dataSource),
       schema,
       filters.toImmutableArraySeq,
       candidates.toImmutableArraySeq).runInPython()
+  }
+
+  /**
+   * (Driver-side) Run Python process to finish planning the lookup of a reader that prunes
+   * columns, from the reader that [[planLookupInPython]] returned: prune the columns to
+   * `requiredSchema`, when Spark pruned them, then get the description, the custom metrics and
+   * the maximum number of parameter rows per request.
+   */
+  def finishLookupPlanInPython(
+      selection: PythonDataSourceLookupSelection,
+      requiredSchema: Option[StructType]): PythonDataSourceLookupPlan = {
+    new UserDefinedPythonDataSourceLookupFinishRunner(
+      createPythonFunction(selection.reader),
+      selection.parameterTypes,
+      requiredSchema).runInPython()
   }
 
   /**
@@ -641,11 +657,12 @@ private[python] class PythonDataSourceFilters(
 }
 
 /**
- * The result of planning a lookup in Python, with [[UserDefinedPythonDataSourceLookupPlanRunner]].
+ * The result of the first pass of lookup planning in Python, with
+ * [[UserDefinedPythonDataSourceLookupPlanRunner]].
  *
- * @param reader The planned lookup reader, pickled, which the executors use to look up rows.
- * @param arrowForm Whether the reader is a `DataSourceArrowLookupReader`, which takes and returns
- *                  Arrow batches rather than tuples.
+ * @param reader The lookup reader after the selection, pickled: the planned reader when `plan` is
+ *               defined, and the reader that [[UserDefinedPythonDataSourceLookupFinishRunner]]
+ *               continues from otherwise.
  * @param pushedFilterIndexes The positions of the filters that the reader pushes, among the
  *                            filters that were sent.
  * @param selectedIndexes The positions of the selected lookup predicates among the candidates, in
@@ -653,19 +670,109 @@ private[python] class PythonDataSourceFilters(
  *                        a parameter row. Spark rejects an empty or a duplicate selection.
  * @param parameterTypes The data type of each field of a parameter row: that of the parameter of
  *                       each selected predicate, in order.
+ * @param plan The planned lookup, or None when the reader prunes columns, so that planning
+ *             finishes after Spark prunes them.
+ */
+case class PythonDataSourceLookupSelection(
+    reader: Array[Byte],
+    pushedFilterIndexes: Seq[Int],
+    selectedIndexes: Seq[Int],
+    parameterTypes: Seq[DataType],
+    plan: Option[PythonDataSourceLookupPlan])
+
+/**
+ * A lookup planned in Python.
+ *
+ * @param reader The planned lookup reader, pickled, which the executors use to look up rows.
+ * @param arrowForm Whether the reader is a `DataSourceArrowLookupReader`, which takes and returns
+ *                  Arrow batches rather than tuples.
+ * @param parameterTypes The data type of each field of a parameter row.
+ * @param readSchema The schema that `pruneColumns` returned, or None when the reader does not
+ *                   prune columns and returns rows of the table schema.
+ * @param description The description of the lookups, for `Scan.description`.
+ * @param customMetrics The name and description of each custom metric of the lookups.
  * @param maxParameterRowsPerRequest The maximum number of parameter rows per request, which Spark
  *                                   checks to be positive.
  */
 case class PythonDataSourceLookupPlan(
     reader: Array[Byte],
     arrowForm: Boolean,
-    pushedFilterIndexes: Seq[Int],
-    selectedIndexes: Seq[Int],
     parameterTypes: Seq[DataType],
+    readSchema: Option[StructType],
+    description: String,
+    customMetrics: Seq[(String, String)],
     maxParameterRowsPerRequest: Int)
 
+object PythonDataSourceLookupPlan {
+  /**
+   * Receives the planned lookup that `finish_lookup_plan` in
+   * `pyspark.sql.worker.plan_data_source_lookup` writes, after the pickled `reader`.
+   */
+  def receive(
+      dataIn: DataInputStream,
+      reader: Array[Byte],
+      parameterTypes: Seq[DataType]): PythonDataSourceLookupPlan = {
+    // Receive whether the reader takes and returns Arrow batches, sent as 1 or 0.
+    val arrowForm = dataIn.readInt() != 0
+
+    // Receive the read schema, if the reader pruned the columns.
+    val readSchema = Option.when(dataIn.readInt() != 0) {
+      val schemaJson = PythonWorkerUtils.readUTF(dataIn)
+      DataType.fromJson(schemaJson) match {
+        case schema: StructType => schema
+        case other => throw QueryCompilationErrors.schemaIsNotStructTypeError(schemaJson, other)
+      }
+    }
+
+    // Receive the description and the custom metrics.
+    val description = PythonWorkerUtils.readUTF(dataIn)
+    val customMetrics = Seq.fill(dataIn.readInt()) {
+      val name = PythonWorkerUtils.readUTF(dataIn)
+      name -> PythonWorkerUtils.readUTF(dataIn)
+    }
+    // A custom metric of the source must not take the name of a metric that Spark reports for
+    // every Python data source scan, or one would hide the other.
+    customMetrics.map(_._1).find(PythonSQLMetrics.pythonSizeMetricsDesc.contains).foreach {
+      name =>
+        throw QueryCompilationErrors.pythonDataSourceError(
+          action = "plan",
+          tpe = "lookup",
+          msg = s"supportedCustomMetrics() returned the metric '$name', whose name Spark " +
+            "reserves for the metrics of every Python data source scan: " +
+            PythonSQLMetrics.pythonSizeMetricsDesc.keys.toSeq.sorted.mkString(", ") + ".")
+    }
+
+    // Receive the maximum number of parameter rows per request.
+    val maxParameterRowsPerRequest = dataIn.readInt()
+
+    PythonDataSourceLookupPlan(
+      reader = reader,
+      arrowForm = arrowForm,
+      parameterTypes = parameterTypes,
+      readSchema = readSchema,
+      description = description,
+      customMetrics = customMetrics,
+      maxParameterRowsPerRequest = maxParameterRowsPerRequest)
+  }
+
+  /** Receives the pickled reader, or the exception that the Python worker raised. */
+  private[python] def receiveReader(dataIn: DataInputStream): Array[Byte] = {
+    val length = dataIn.readInt()
+    if (length == SpecialLengths.PYTHON_EXCEPTION_THROWN) {
+      val msg = PythonWorkerUtils.readUTF(dataIn)
+      throw QueryCompilationErrors.pythonDataSourceError(
+        action = "plan", tpe = "lookup", msg = msg)
+    }
+    PythonWorkerUtils.readBytes(length, dataIn)
+  }
+
+  // The planning passes of `pyspark.sql.worker.plan_data_source_lookup`.
+  private[python] val PLAN_SELECT = 0
+  private[python] val PLAN_FINISH = 1
+}
+
 /**
- * Plan a lookup on a Python data source.
+ * Plan a lookup on a Python data source, up to the selection of the lookup predicates.
  *
  * @param dataSource a Python data source instance
  * @param schema schema of the Python data source
@@ -677,7 +784,7 @@ private class UserDefinedPythonDataSourceLookupPlanRunner(
     schema: StructType,
     filters: Seq[Filter],
     candidates: Seq[V2Predicate])
-    extends PythonPlannerRunner[PythonDataSourceLookupPlan](dataSource) {
+    extends PythonPlannerRunner[PythonDataSourceLookupSelection](dataSource) {
   import UserDefinedPythonDataSourceLookupPlanRunner._
 
   private val serializedFilters = new PythonDataSourceFilters(schema, filters)
@@ -707,6 +814,9 @@ private class UserDefinedPythonDataSourceLookupPlanRunner(
   }
 
   override protected def writeToPython(dataOut: DataOutputStream, pickler: Pickler): Unit = {
+    // Send the planning pass
+    dataOut.writeInt(PythonDataSourceLookupPlan.PLAN_SELECT)
+
     // Send Python data source
     PythonWorkerUtils.writePythonFunction(dataSource, dataOut)
 
@@ -721,34 +831,68 @@ private class UserDefinedPythonDataSourceLookupPlanRunner(
     dataOut.writeBoolean(SQLConf.get.pythonFilterPushDown)
   }
 
-  override protected def receiveFromPython(dataIn: DataInputStream): PythonDataSourceLookupPlan = {
+  override protected def receiveFromPython(
+      dataIn: DataInputStream): PythonDataSourceLookupSelection = {
     // Receive the pickled lookup reader or an exception raised in Python worker.
-    val length = dataIn.readInt()
-    if (length == SpecialLengths.PYTHON_EXCEPTION_THROWN) {
-      val msg = PythonWorkerUtils.readUTF(dataIn)
-      throw QueryCompilationErrors.pythonDataSourceError(
-        action = "plan", tpe = "lookup", msg = msg)
-    }
-    val reader = PythonWorkerUtils.readBytes(length, dataIn)
-
-    // Receive whether the reader takes and returns Arrow batches, sent as 1 or 0.
-    val arrowForm = dataIn.readInt() != 0
+    val reader = PythonDataSourceLookupPlan.receiveReader(dataIn)
 
     // Receive the pushed filters and the selected candidates, as lists of indices.
     val pushedFilterIndexes =
       Seq.fill(dataIn.readInt())(serializedFilters.filterIndex(dataIn.readInt()))
     val selectedIndexes = Seq.fill(dataIn.readInt())(dataIn.readInt())
+    val selectedParameterTypes = selectedIndexes.map(parameterTypes)
 
-    // Receive the maximum number of parameter rows per request.
-    val maxParameterRowsPerRequest = dataIn.readInt()
+    // Receive the planned lookup, unless the reader prunes columns, sent after 1 or 0.
+    val plan = Option.when(dataIn.readInt() != 0) {
+      PythonDataSourceLookupPlan.receive(dataIn, reader, selectedParameterTypes)
+    }
 
-    PythonDataSourceLookupPlan(
+    PythonDataSourceLookupSelection(
       reader = reader,
-      arrowForm = arrowForm,
       pushedFilterIndexes = pushedFilterIndexes,
       selectedIndexes = selectedIndexes,
-      parameterTypes = selectedIndexes.map(parameterTypes),
-      maxParameterRowsPerRequest = maxParameterRowsPerRequest)
+      parameterTypes = selectedParameterTypes,
+      plan = plan)
+  }
+}
+
+/**
+ * Finish planning the lookup of a Python data source whose reader prunes columns.
+ *
+ * @param reader the lookup reader after the selection of the lookup predicates
+ * @param parameterTypes the data type of each field of a parameter row
+ * @param requiredSchema the columns that Spark requires, or None when Spark did not prune them
+ */
+private class UserDefinedPythonDataSourceLookupFinishRunner(
+    reader: PythonFunction,
+    parameterTypes: Seq[DataType],
+    requiredSchema: Option[StructType])
+    extends PythonPlannerRunner[PythonDataSourceLookupPlan](reader) {
+
+  // See the logic in `pyspark.sql.worker.plan_data_source_lookup.py`.
+  override val workerModule = "pyspark.sql.worker.plan_data_source_lookup"
+
+  override protected def runnerConf: Map[String, String] = {
+    super.runnerConf ++ SQLConf.get.pythonDataSourceProfiler.map(p =>
+      Map(SQLConf.PYTHON_DATA_SOURCE_PROFILER.key -> p)
+    ).getOrElse(Map.empty)
+  }
+
+  override protected def writeToPython(dataOut: DataOutputStream, pickler: Pickler): Unit = {
+    // Send the planning pass
+    dataOut.writeInt(PythonDataSourceLookupPlan.PLAN_FINISH)
+
+    // Send the lookup reader
+    PythonWorkerUtils.writePythonFunction(reader, dataOut)
+
+    // Send the required columns, if Spark pruned them
+    dataOut.writeBoolean(requiredSchema.isDefined)
+    requiredSchema.foreach(schema => PythonWorkerUtils.writeUTF(schema.json, dataOut))
+  }
+
+  override protected def receiveFromPython(dataIn: DataInputStream): PythonDataSourceLookupPlan = {
+    val plannedReader = PythonDataSourceLookupPlan.receiveReader(dataIn)
+    PythonDataSourceLookupPlan.receive(dataIn, plannedReader, parameterTypes)
   }
 }
 

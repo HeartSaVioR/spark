@@ -16,7 +16,7 @@
  */
 package org.apache.spark.sql.execution.datasources.v2.python
 
-import org.apache.spark.sql.connector.metric.{CustomMetric, CustomTaskMetric}
+import org.apache.spark.sql.connector.metric.{CustomMetric, CustomSumMetric, CustomTaskMetric}
 import org.apache.spark.sql.execution.metric.SQLMetric
 import org.apache.spark.sql.execution.python.PythonSQLMetrics
 import org.apache.spark.util.MetricUtils
@@ -31,6 +31,17 @@ class PythonCustomMetric(
   override def aggregateTaskMetrics(taskMetrics: Array[Long]): String = {
     MetricUtils.stringValue("size", taskMetrics, Array.empty[Long])
   }
+}
+
+/**
+ * A custom metric that a Python data source declares for its lookups, with
+ * `DataSourceLookupReader.supportedCustomMetrics()`. Spark sums the values of the tasks.
+ */
+class PythonLookupCustomMetric(
+    override val name: String,
+    override val description: String) extends CustomSumMetric {
+  // To allow the aggregation can be called. See `SQLAppStatusListener.aggregateMetrics`
+  def this() = this(null, null)
 }
 
 class PythonCustomTaskMetric(

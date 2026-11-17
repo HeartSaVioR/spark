@@ -17,7 +17,7 @@
 package org.apache.spark.sql.execution.datasources.v2.python
 
 import org.apache.spark.sql.connector.expressions.filter.Predicate
-import org.apache.spark.sql.connector.read.{Scan, ScanBuilder, SupportsExternalLookup, SupportsPushDownFilters, SupportsPushDownLimit}
+import org.apache.spark.sql.connector.read.{Scan, ScanBuilder, SupportsExternalLookup, SupportsPushDownFilters, SupportsPushDownLimit, SupportsPushDownRequiredColumns}
 import org.apache.spark.sql.errors.QueryCompilationErrors
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.sources.Filter
@@ -60,8 +60,12 @@ class PythonScanBuilder(
   private var deferredPlanning: Boolean = false
   // The lookup planned in `selectLookupPredicates`, which makes the scan a lookup scan.
   private var lookupPlan: Option[PythonDataSourceLookupPlan] = None
+  // The selection of a lookup reader that prunes columns, whose planning finishes once Spark has
+  // pruned them, in `pruneLookupColumns`, or in `build` if Spark did not.
+  private var pendingLookup: Option[PythonDataSourceLookupSelection] = None
 
   override def build(): Scan = {
+    pendingLookup.foreach(_ => finishLookupPlan(requiredSchema = None))
     if (deferredPlanning && readInfo.isEmpty) {
       // Reached when a pushdown pass ran but planned no read info: either the filter pass
       // deferred planning and no limit followed, or a pushed limit was rejected (including a
@@ -168,13 +172,45 @@ class PythonScanBuilder(
   // of a lookup scan again on the returned rows. Spark calls no `pushLimit` on a lookup builder.
   override def selectLookupPredicates(candidates: Array[Predicate]): Array[Predicate] = {
     val dataSource = ds.getOrCreateDataSourceInPython(shortName, options, Some(outputSchema))
-    val plan = ds.source.planLookupInPython(dataSource, outputSchema, allFilters, candidates)
-    lookupPlan = Some(plan)
-    supportedFilters = plan.pushedFilterIndexes.map(allFilters).toArray
+    val selection =
+      ds.source.planLookupInPython(dataSource, outputSchema, allFilters, candidates)
+    lookupPlan = selection.plan
+    pendingLookup = if (selection.plan.isEmpty) Some(selection) else None
+    supportedFilters = selection.pushedFilterIndexes.map(allFilters).toArray
     // A lookup scan plans no batch read.
     readInfo = None
     deferredPlanning = false
     // The same instances that Spark offered, which it matches by identity, in the reader's order.
-    plan.selectedIndexes.map(candidates).toArray
+    selection.selectedIndexes.map(candidates).toArray
   }
+
+  // Called by Spark on the builder of a lookup scan after `selectLookupPredicates`, with whole
+  // top-level columns that include those of the selected predicates. Only a lookup reader that
+  // overrides `pruneColumns` prunes them; a batch scan is never pruned.
+  protected def pruneLookupColumns(requiredSchema: StructType): Unit = {
+    if (pendingLookup.isDefined) {
+      finishLookupPlan(Some(requiredSchema))
+    }
+  }
+
+  private def finishLookupPlan(requiredSchema: Option[StructType]): Unit = {
+    lookupPlan = pendingLookup.map(ds.source.finishLookupPlanInPython(_, requiredSchema))
+    pendingLookup = None
+  }
+}
+
+/**
+ * The scan builder of a Python data source that serves lookups. Spark prunes the columns of a
+ * lookup scan through [[SupportsPushDownRequiredColumns]], which the builder of a table without
+ * lookups does not implement, so that its batch scans are planned as before.
+ */
+class PythonLookupScanBuilder(
+    ds: PythonDataSourceV2,
+    shortName: String,
+    outputSchema: StructType,
+    options: CaseInsensitiveStringMap,
+    lookupOnly: Boolean)
+    extends PythonScanBuilder(ds, shortName, outputSchema, options, lookupOnly)
+    with SupportsPushDownRequiredColumns {
+  override def pruneColumns(requiredSchema: StructType): Unit = pruneLookupColumns(requiredSchema)
 }

@@ -26,12 +26,13 @@ import org.apache.spark.sql.connector.catalog.{SupportsRead, Table}
 import org.apache.spark.sql.connector.catalog.TableCapability._
 import org.apache.spark.sql.connector.expressions.FieldReference
 import org.apache.spark.sql.connector.expressions.filter.Predicate
-import org.apache.spark.sql.connector.read.LookupParameter
+import org.apache.spark.sql.connector.read.{LookupParameter, SupportsPushDownRequiredColumns}
 import org.apache.spark.sql.execution.datasources.v2.{BatchScanExec, DataSourceV2Relation, ExternalLookupRelation}
 import org.apache.spark.sql.execution.datasources.v2.python.{PythonExternalLookupReaderFactory, PythonScan, PythonScanBuilder}
+import org.apache.spark.sql.execution.metric.SQLMetrics
 import org.apache.spark.sql.execution.streaming.runtime.MemoryStream
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.{IntegerType, LongType}
+import org.apache.spark.sql.types.{IntegerType, LongType, StructType}
 
 /**
  * Tests of the driver-side planning of external lookups on Python data sources. The lookup
@@ -373,6 +374,154 @@ class PythonDataSourceExternalLookupSuite extends PythonDataSourceSuiteBase {
           "action" -> "plan",
           "type" -> "lookup",
           "msg" -> "(?s).*DATA_SOURCE_PUSHDOWN_DISABLED.*TestLookupReader.*pushFilters.*"),
+        matchPVals = true)
+    }
+  }
+
+  // The methods of a lookup reader that prunes the columns to the Python expression of the
+  // `prune` option, over the required schema `required`, by default the required schema itself.
+  private val pruningLookupReaderMethods =
+    """
+      |    def pruneColumns(self, requiredSchema):
+      |        from pyspark.sql.types import IntegerType, StructField, StructType
+      |        return eval(self.options.get("prune", "required"), {
+      |            "required": requiredSchema,
+      |            "IntegerType": IntegerType,
+      |            "StructField": StructField,
+      |            "StructType": StructType,
+      |        })
+      |""".stripMargin
+
+  test("a lookup reader that prunes columns reads only the required columns") {
+    assume(shouldTestPandasUDFs)
+    registerLookupSource(lookupSourceScript(
+      batchReader = None, lookupReaderMethods = pruningLookupReaderMethods))
+    withExternalLookup() {
+      val lookup = lookupTable()
+      val joined = joinWithStream(lookup).select("value", "name")
+      val prepared = preparedLookupJoin(joined).get
+      // Spark keeps `id`, which the selected predicate `id = ?` reads, and drops `tier`.
+      val pruned = StructType.fromDDL("id BIGINT, name STRING")
+      assert(prepared.scan.readSchema() === pruned)
+      assert(prepared.scan.asInstanceOf[PythonScan].getMetaData()("ReadSchema") ===
+        pruned.simpleString)
+      assert(prepared.lookupInput.map(_.name) === Seq("id", "name"))
+      assert(prepared.lookupOutput.map(_.name) === Seq("name"))
+      assert(prepared.readerFactory.asInstanceOf[PythonExternalLookupReaderFactory].readSchema ===
+        pruned)
+
+      // A read schema may hold more columns than Spark requires.
+      val wider = preparedLookupJoin(joinWithStream(lookupTable(
+        "prune" -> "StructType(required.fields + [StructField('tier', IntegerType())])"))
+        .select("value", "name")).get
+      assert(wider.scan.readSchema().fieldNames.toSeq === Seq("id", "name", "tier"))
+    }
+
+    // A lookup reader that does not override pruneColumns reads the whole table.
+    registerLookupSource(lookupSourceScript(batchReader = None))
+    withExternalLookup() {
+      val prepared = preparedLookupJoin(joinWithStream(lookupTable()).select("value", "name")).get
+      assert(prepared.scan.readSchema() === StructType.fromDDL("id BIGINT, tier INT, name STRING"))
+    }
+  }
+
+  test("a pruned schema that breaks the rules of a read schema fails the query") {
+    assume(shouldTestPandasUDFs)
+    registerLookupSource(lookupSourceScript(
+      batchReader = None, lookupReaderMethods = pruningLookupReaderMethods))
+    withExternalLookup() {
+      def planningError(prune: String): AnalysisException = intercept[AnalysisException] {
+        joinWithStream(lookupTable("prune" -> prune)).select("value", "name")
+          .queryExecution.optimizedPlan
+      }
+
+      checkError(
+        exception = planningError("StructType([f for f in required.fields if f.name != 'name'])"),
+        condition = "DATA_SOURCE_INVALID_EXTERNAL_LOOKUP.MISSING_SCAN_FIELD",
+        parameters = Map("table" -> quotedName, "field" -> "`name`"))
+      checkError(
+        exception = planningError("StructType().add('id', 'integer').add('name', 'string')"),
+        condition = "DATA_SOURCE_INVALID_EXTERNAL_LOOKUP.UNKNOWN_SCAN_FIELD",
+        parameters = Map("table" -> quotedName, "field" -> "`id`"))
+      checkError(
+        exception = planningError("'id BIGINT, name STRING'"),
+        condition = "PYTHON_DATA_SOURCE_ERROR",
+        parameters = Map(
+          "action" -> "plan",
+          "type" -> "lookup",
+          "msg" -> "(?s).*DATA_SOURCE_INVALID_RETURN_TYPE.*pruneColumns.*"),
+        matchPVals = true)
+    }
+  }
+
+  test("only lookup scans are pruned") {
+    assume(shouldTestPandasUDFs)
+    registerLookupSource(lookupSourceScript(lookupReaderMethods = pruningLookupReaderMethods))
+    withExternalLookup() {
+      // A batch read of a data source that also serves lookups is not pruned.
+      val names = lookupTable().select("name")
+      val batchScan = collectFirst(names.queryExecution.executedPlan) {
+        case scan: BatchScanExec => scan.scan
+      }.get
+      assert(batchScan.readSchema() === StructType.fromDDL("id BIGINT, tier INT, name STRING"))
+      checkAnswer(names, Row("one"))
+      assert(scanBuilder(lookupTable()).isInstanceOf[SupportsPushDownRequiredColumns])
+    }
+    // The scan builder of a table without lookups prunes no columns, as before.
+    withSQLConf(SQLConf.PYTHON_EXTERNAL_LOOKUP_ENABLED.key -> "false") {
+      assert(!scanBuilder(lookupTable()).isInstanceOf[SupportsPushDownRequiredColumns])
+    }
+  }
+
+  test("a lookup scan has the description and the custom metrics of its lookup reader") {
+    assume(shouldTestPandasUDFs)
+    registerLookupSource(lookupSourceScript(lookupReaderMethods =
+      """
+        |    def description(self):
+        |        return self.options.get("description", super().description())
+        |
+        |    def supportedCustomMetrics(self):
+        |        return ast.literal_eval(self.options.get("metrics", "{}"))
+        |""".stripMargin))
+    withExternalLookup() {
+      def lookupScan(options: (String, String)*): PythonScan =
+        preparedLookupJoin(joinWithStream(lookupTable(options: _*).hint("EXTERNAL_LOOKUP")))
+          .get.scan.asInstanceOf[PythonScan]
+      val pythonMetrics = PythonSQLMetrics.pythonSizeMetricsDesc
+
+      // By default, the description is the class name, and there are no custom metrics.
+      val default = lookupScan()
+      assert(default.description() === "TestLookupReader")
+      assert(default.supportedCustomMetrics().map(_.name()).toSet === pythonMetrics.keySet)
+
+      val scan = lookupScan(
+        "description" -> "MyStore(table=t)",
+        "metrics" -> "{'backendCalls': 'number of backend calls'}")
+      assert(scan.description() === "MyStore(table=t)")
+      val metrics = scan.supportedCustomMetrics()
+      assert(metrics.map(m => m.name() -> m.description()).toMap ===
+        pythonMetrics + ("backendCalls" -> "number of backend calls"))
+      // Spark creates the SQL metric of each custom metric, and sums the values of the tasks.
+      val backendCalls = metrics.find(_.name() == "backendCalls").get
+      SQLMetrics.createV2CustomMetric(spark.sparkContext, backendCalls)
+      assert(backendCalls.aggregateTaskMetrics(Array(1L, 2L)) === "3")
+
+      // A batch scan of the same data source keeps the description of a Python scan.
+      val batchScan = collectFirst(lookupTable().queryExecution.executedPlan) {
+        case scan: BatchScanExec => scan.scan
+      }.get
+      assert(batchScan.description() === "(Python)")
+
+      // A custom metric may not take the name of a metric of every Python data source scan.
+      checkError(
+        exception = intercept[AnalysisException] {
+          lookupScan("metrics" -> "{'pythonDataSent': 'bytes'}")
+        },
+        condition = "PYTHON_DATA_SOURCE_ERROR",
+        parameters = Map(
+          "action" -> "plan",
+          "type" -> "lookup",
+          "msg" -> "(?s).*supportedCustomMetrics\\(\\) returned the metric 'pythonDataSent'.*"),
         matchPVals = true)
     }
   }

@@ -42,7 +42,7 @@ class PythonScan(
   override def toBatch: Batch = new PythonBatch(ds, shortName, outputSchema, options, readInfo)
 
   override def toExternalLookup(): ExternalLookup = lookupPlan match {
-    case Some(plan) => new PythonExternalLookup(ds.source, plan, outputSchema)
+    case Some(plan) => new PythonExternalLookup(ds.source, plan, readSchema())
     case None => super.toExternalLookup()
   }
 
@@ -64,12 +64,16 @@ class PythonScan(
     }
   }
 
-  override def description: String = "(Python)"
+  // A lookup scan has the description, the read schema and the custom metrics that its lookup
+  // reader reported while Spark planned it.
+  override def description: String = lookupPlan.map(_.description).getOrElse("(Python)")
 
-  override def readSchema(): StructType = outputSchema
+  override def readSchema(): StructType = lookupPlan.flatMap(_.readSchema).getOrElse(outputSchema)
 
   override def supportedCustomMetrics(): Array[CustomMetric] =
-    ds.source.createPythonMetrics()
+    ds.source.createPythonMetrics() ++ lookupPlan.toSeq.flatMap(_.customMetrics).map {
+      case (name, description) => new PythonLookupCustomMetric(name, description)
+    }
 
   override def columnarSupportMode(): Scan.ColumnarSupportMode =
     Scan.ColumnarSupportMode.UNSUPPORTED
@@ -77,7 +81,7 @@ class PythonScan(
   override def getMetaData(): Map[String, String] = {
     Map(
       "PushedFilters" -> supportedFilters.mkString("[", ", ", "]"),
-      "ReadSchema" -> outputSchema.simpleString
+      "ReadSchema" -> readSchema().simpleString
     ) ++ pushedLimit.map(limit => "PushedLimit" -> s"LIMIT $limit")
   }
 }

@@ -21,6 +21,7 @@ from dataclasses import dataclass
 from typing import (
     TYPE_CHECKING,
     Any,
+    Dict,
     Iterable,
     Iterator,
     List,
@@ -1133,7 +1134,9 @@ class DataSourceLookupReader(ABC):
     batch of stream rows, Spark sends the join keys to it and joins the rows that it returns.
 
     Spark plans the lookup on the driver with :meth:`pushFilters`,
-    :meth:`selectLookupPredicates` and :meth:`maxParameterRowsPerRequest`, in that order. It then
+    :meth:`selectLookupPredicates`, :meth:`pruneColumns` (only if overridden),
+    :meth:`description`, :meth:`supportedCustomMetrics` and :meth:`maxParameterRowsPerRequest`,
+    in that order. It then
     pickles the reader and, on the executors, calls :meth:`lookup` and :meth:`close` on a copy
     of it per input partition. So the reader must stay picklable, and changes that the planning
     methods make to `self` are visible to :meth:`lookup`. Create connections and other
@@ -1264,6 +1267,126 @@ class DataSourceLookupReader(ABC):
         ...     return []
         """
         ...
+
+    def pruneColumns(self, requiredSchema: StructType) -> StructType:
+        """
+        Called with the columns that the query needs from the data source, and returns the
+        schema of the rows that :meth:`lookup` returns.
+
+        Spark passes only whole top-level columns, never nested fields. They always include
+        the columns that the selected predicates read, because Spark checks those predicates on
+        every returned row, and the columns of the filters and of the rest of the join.
+
+        The returned schema is the read schema:
+
+        - It lists only top-level columns of the data source schema, each at most once, with
+          the same name and data type, in any order.
+        - It must include every column of ``requiredSchema``. It may include more.
+        - A field may be declared NOT NULL where the data source schema allows nulls, at any
+          nested level. Returned values must then never be null there.
+
+        :meth:`lookup` then returns rows of this schema, in its order.
+
+        Spark calls this method only if the class overrides it. If it does not, Spark does
+        not prune, and :meth:`lookup` returns rows of the whole data source schema.
+
+        .. versionadded:: 4.5.0
+
+        Parameters
+        ----------
+        requiredSchema : :class:`StructType`
+            The top-level columns that the query needs, with the data source's types.
+
+        Returns
+        -------
+        :class:`StructType`
+            The read schema.
+
+        Side effects
+        ------------
+        This method may modify ``self``, for example to remember the columns for
+        :meth:`lookup`. The object must remain picklable.
+
+        Notes
+        -----
+        This method runs on the driver, at most once per planning pass, after
+        :meth:`selectLookupPredicates`.
+
+        Spark enforces the rules of the read schema: a column that is not in the data source
+        schema, or that has another type, fails the query with
+        ``DATA_SOURCE_INVALID_EXTERNAL_LOOKUP.UNKNOWN_SCAN_FIELD``; a column listed twice with
+        ``DUPLICATE_SCAN_FIELD``; a required column that is missing with
+        ``MISSING_SCAN_FIELD``. A null in a field declared NOT NULL fails the task with
+        ``NULL_IN_NOT_NULL_FIELD``.
+
+        Examples
+        --------
+        Read exactly the required columns:
+
+        >>> def pruneColumns(self, requiredSchema):
+        ...     self.columns = requiredSchema.fieldNames()
+        ...     return requiredSchema
+        """
+        raise PySparkNotImplementedError(
+            errorClass="NOT_IMPLEMENTED",
+            messageParameters={"feature": "pruneColumns"},
+        )
+
+    def description(self) -> str:
+        """
+        Returns a short description of the lookups, shown in the query plan.
+
+        It may include the filters that the data source serves or the values of important
+        options, such as a table name. It does not need to include the read schema, which
+        Spark already shows. By default, it returns the class name.
+
+        .. versionadded:: 4.5.0
+
+        Returns
+        -------
+        str
+            The description.
+
+        Notes
+        -----
+        This method runs on the driver, once per planning pass, after :meth:`pruneColumns`.
+        Spark redacts the description with ``spark.sql.redaction.string.regex``, but do not put
+        secrets in it.
+
+        Examples
+        --------
+        >>> def description(self):
+        ...     return f"MyStore(table={self.table}, region={self.region})"
+        """
+        return type(self).__name__
+
+    def supportedCustomMetrics(self) -> Dict[str, str]:
+        """
+        Returns the custom metrics that the lookups report, as a mapping from metric name to
+        description.
+
+        Spark shows each metric on the lookup join in the SQL UI, as the sum of the values
+        that the tasks report. By default, there are none.
+
+        .. versionadded:: 4.5.0
+
+        Returns
+        -------
+        dict
+            Metric names (str) mapped to their descriptions (str).
+
+        Notes
+        -----
+        This method runs on the driver, once per planning pass. Spark also shows its own
+        lookup metrics (requests, parameter rows, cache hits, lookup time) and the bytes sent
+        to and received from Python.
+
+        Examples
+        --------
+        >>> def supportedCustomMetrics(self):
+        ...     return {"backendCalls": "number of backend calls"}
+        """
+        return {}
 
     def maxParameterRowsPerRequest(self) -> int:
         """

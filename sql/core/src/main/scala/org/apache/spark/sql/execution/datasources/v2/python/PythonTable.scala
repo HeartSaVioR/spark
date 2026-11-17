@@ -52,8 +52,12 @@ class PythonTable(
   }
 
   override def newScanBuilder(options: CaseInsensitiveStringMap): ScanBuilder = {
-    val lookupOnly = supportsExternalLookup && !dataSourceInPython.supportsBatchRead
-    new PythonScanBuilder(ds, shortName, outputSchema, options, lookupOnly)
+    if (supportsExternalLookup) {
+      val lookupOnly = !dataSourceInPython.supportsBatchRead
+      new PythonLookupScanBuilder(ds, shortName, outputSchema, options, lookupOnly)
+    } else {
+      new PythonScanBuilder(ds, shortName, outputSchema, options)
+    }
   }
 
   override def schema(): StructType = outputSchema

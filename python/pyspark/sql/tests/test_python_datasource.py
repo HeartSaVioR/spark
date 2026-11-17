@@ -55,7 +55,15 @@ from pyspark.sql.datasource import (
 )
 from pyspark.sql.functions import spark_partition_id
 from pyspark.sql.session import SparkSession
-from pyspark.sql.types import DecimalType, IntegerType, Row, StructField, StructType, VariantVal
+from pyspark.sql.types import (
+    DecimalType,
+    IntegerType,
+    Row,
+    StructField,
+    StructType,
+    VariantVal,
+    _parse_datatype_json_string,
+)
 from pyspark.testing import assertDataFrameEqual
 from pyspark.testing.sqlutils import (
     SPARK_HOME,
@@ -207,16 +215,44 @@ class PythonDataSourceLookupPlanningTests(unittest.TestCase):
         self._read_utf8(outfile)  # the schema
         return read_int(outfile), read_int(outfile)
 
-    def _plan_lookup(self, reader, candidates, filters=(), filter_pushdown=True, arrow=False):
-        """
-        Runs `plan_data_source_lookup` with a data source whose `lookupReader()` returns `reader`,
-        and returns the planned reader, the Arrow flag, the pushed filter indices, the selected
-        candidate indices and the maximum number of parameter rows per request.
-        """
-        from pyspark.serializers import CloudPickleSerializer, read_int
-
+    @staticmethod
+    def _plan_worker():
         with mock.patch.dict(os.environ, {"SPARK_PYTHON_RUNTIME": "PYTHON_WORKER"}):
             from pyspark.sql.worker import plan_data_source_lookup
+
+        return plan_data_source_lookup
+
+    def _read_plan(self, outfile):
+        """Reads the planned lookup that `finish_lookup_plan` writes, as a dict."""
+        from pyspark.serializers import read_int
+
+        is_arrow = read_int(outfile)
+        read_schema = None
+        if read_int(outfile):
+            read_schema = _parse_datatype_json_string(self._read_utf8(outfile))
+        description = self._read_utf8(outfile)
+        metrics = {}
+        for _ in range(read_int(outfile)):
+            name = self._read_utf8(outfile)
+            metrics[name] = self._read_utf8(outfile)
+        return {
+            "is_arrow": is_arrow,
+            "read_schema": read_schema,
+            "description": description,
+            "metrics": metrics,
+            "max_rows": read_int(outfile),
+        }
+
+    def _plan_select(self, reader, candidates, filters=(), filter_pushdown=True):
+        """
+        Runs the first pass of `plan_data_source_lookup` with a data source whose
+        `lookupReader()` returns `reader`, and returns the reader after the pass, the pushed
+        filter indices, the selected candidate indices, and the planned lookup, or None when
+        the reader prunes columns.
+        """
+        from pyspark.serializers import CloudPickleSerializer, read_int, write_int
+
+        worker = self._plan_worker()
 
         class LookupDataSource(DataSource):
             def lookupReader(self, schema):
@@ -224,6 +260,7 @@ class PythonDataSourceLookupPlanningTests(unittest.TestCase):
 
         schema = StructType().add("id", "long").add("tier", "integer")
         infile = io.BytesIO()
+        write_int(worker.PLAN_SELECT, infile)
         CloudPickleSerializer()._write_with_length(LookupDataSource(options={}), infile)
         self._write_utf8(schema.json(), infile)
         self._write_utf8(json.dumps(list(filters)), infile)
@@ -231,16 +268,51 @@ class PythonDataSourceLookupPlanningTests(unittest.TestCase):
         infile.write(b"\x01" if filter_pushdown else b"\x00")
         infile.seek(0)
         outfile = io.BytesIO()
-        plan_data_source_lookup._main(infile, outfile)
+        worker._main(infile, outfile)
 
         outfile.seek(0)
         planned = CloudPickleSerializer().loads(outfile.read(read_int(outfile)))
-        is_arrow = read_int(outfile)
         pushed = [read_int(outfile) for _ in range(read_int(outfile))]
         selected = [read_int(outfile) for _ in range(read_int(outfile))]
-        max_rows = read_int(outfile)
+        plan = self._read_plan(outfile) if read_int(outfile) else None
         self.assertEqual(outfile.read(), b"")
-        return planned, is_arrow, pushed, selected, max_rows
+        return planned, pushed, selected, plan
+
+    def _plan_finish(self, reader, required_schema):
+        """
+        Runs the second pass of `plan_data_source_lookup` on `reader`, with the required columns
+        `required_schema` or None, and returns the planned reader and the planned lookup.
+        """
+        from pyspark.serializers import CloudPickleSerializer, read_int, write_int
+
+        worker = self._plan_worker()
+        infile = io.BytesIO()
+        write_int(worker.PLAN_FINISH, infile)
+        CloudPickleSerializer()._write_with_length(reader, infile)
+        infile.write(b"\x00" if required_schema is None else b"\x01")
+        if required_schema is not None:
+            self._write_utf8(required_schema.json(), infile)
+        infile.seek(0)
+        outfile = io.BytesIO()
+        worker._main(infile, outfile)
+
+        outfile.seek(0)
+        planned = CloudPickleSerializer().loads(outfile.read(read_int(outfile)))
+        plan = self._read_plan(outfile)
+        self.assertEqual(outfile.read(), b"")
+        return planned, plan
+
+    def _plan_lookup(self, reader, candidates, filters=(), filter_pushdown=True):
+        """
+        Plans a lookup with a reader that does not prune columns, in one pass, and returns the
+        planned reader, the Arrow flag, the pushed filter indices, the selected candidate indices
+        and the maximum number of parameter rows per request.
+        """
+        planned, pushed, selected, plan = self._plan_select(
+            reader, candidates, filters=filters, filter_pushdown=filter_pushdown
+        )
+        self.assertIsNotNone(plan)
+        return planned, plan["is_arrow"], pushed, selected, plan["max_rows"]
 
     @staticmethod
     def _candidate(op, column, data_type='"long"'):
@@ -485,6 +557,124 @@ class PythonDataSourceLookupPlanningTests(unittest.TestCase):
             with self.subTest(value=value):
                 _, _, _, _, max_rows = self._plan_lookup(SizedReader(value), candidates)
                 self.assertEqual(max_rows, expected)
+
+    class _RecordingReader(DataSourceLookupReader):
+        """
+        Selects every candidate, records the planning calls in `calls`, and returns `description`
+        and `metrics` when they are given. The planned reader is a copy that carries the calls.
+        """
+
+        def __init__(self, description=None, metrics=None):
+            self.calls = []
+            self._description = description
+            self._metrics = metrics
+
+        def selectLookupPredicates(self, candidates):
+            self.calls.append("selectLookupPredicates")
+            return candidates
+
+        def description(self):
+            self.calls.append("description")
+            return super().description() if self._description is None else self._description
+
+        def supportedCustomMetrics(self):
+            self.calls.append("supportedCustomMetrics")
+            return super().supportedCustomMetrics() if self._metrics is None else self._metrics
+
+        def maxParameterRowsPerRequest(self):
+            self.calls.append("maxParameterRowsPerRequest")
+            return super().maxParameterRowsPerRequest()
+
+        def lookup(self, parameters):
+            return iter([])
+
+    class _PruningReader(_RecordingReader):
+        """A `_RecordingReader` whose `pruneColumns` returns `prune(requiredSchema)`."""
+
+        def __init__(self, prune, **kwargs):
+            super().__init__(**kwargs)
+            self.prune = prune
+
+        def pruneColumns(self, requiredSchema):
+            self.calls.append("pruneColumns")
+            self.required = requiredSchema
+            return self.prune(requiredSchema)
+
+    def test_plan_lookup_prunes_columns_in_a_second_pass(self):
+        candidates = [self._candidate("=", "id")]
+        finish_calls = ["description", "supportedCustomMetrics", "maxParameterRowsPerRequest"]
+
+        # A reader that does not override pruneColumns finishes planning in the first pass.
+        planned, _, selected, plan = self._plan_select(self._RecordingReader(), candidates)
+        self.assertEqual(selected, [0])
+        self.assertEqual(planned.calls, ["selectLookupPredicates"] + finish_calls)
+        self.assertIsNone(plan["read_schema"])
+
+        # A reader that prunes columns stops after the selection, and finishes in the second
+        # pass, from the reader of the first pass, with pruneColumns before the other calls.
+        # StructType.add changes the schema in place, so the read schema is a new one.
+        reader = self._PruningReader(
+            lambda required: StructType(required.fields + [StructField("tier", IntegerType())])
+        )
+        planned, _, selected, plan = self._plan_select(reader, candidates)
+        self.assertEqual(selected, [0])
+        self.assertIsNone(plan)
+        self.assertEqual(planned.calls, ["selectLookupPredicates"])
+
+        required = StructType().add("id", "long")
+        finished, plan = self._plan_finish(planned, required)
+        self.assertEqual(finished.calls, ["selectLookupPredicates", "pruneColumns"] + finish_calls)
+        self.assertEqual(finished.required, required)
+        self.assertEqual(plan["read_schema"], StructType().add("id", "long").add("tier", "integer"))
+        self.assertEqual(plan["max_rows"], 1000)
+
+        # When Spark did not prune the columns, pruneColumns is not called.
+        finished, plan = self._plan_finish(planned, None)
+        self.assertEqual(finished.calls, ["selectLookupPredicates"] + finish_calls)
+        self.assertIsNone(plan["read_schema"])
+
+    def test_plan_lookup_reports_the_description_and_custom_metrics(self):
+        candidates = [self._candidate("=", "id")]
+        # By default, the description is the class name, and there are no custom metrics.
+        _, _, _, plan = self._plan_select(self._RecordingReader(), candidates)
+        self.assertEqual((plan["description"], plan["metrics"]), ("_RecordingReader", {}))
+
+        metrics = {"backendCalls": "number of backend calls", "misses": "number of misses"}
+        reader = self._RecordingReader(description="MyStore(table=t)", metrics=metrics)
+        _, _, _, plan = self._plan_select(reader, candidates)
+        self.assertEqual((plan["description"], plan["metrics"]), ("MyStore(table=t)", metrics))
+
+        # A reader that prunes columns reports them in the second pass.
+        reader = self._PruningReader(lambda required: required, description="d", metrics=metrics)
+        planned, _, _, _ = self._plan_select(reader, candidates)
+        _, plan = self._plan_finish(planned, StructType().add("id", "long"))
+        self.assertEqual((plan["description"], plan["metrics"]), ("d", metrics))
+
+    def test_plan_lookup_validates_the_schema_description_and_metrics(self):
+        from pyspark.errors import PySparkValueError
+
+        candidates = [self._candidate("=", "id")]
+        required = StructType().add("id", "long")
+        cases = [
+            (self._PruningReader(lambda _: "id BIGINT"), "pruneColumns", "StructType"),
+            (self._PruningReader(lambda _: None), "pruneColumns", "StructType"),
+            (self._RecordingReader(description=5), "description", "str"),
+            (self._RecordingReader(metrics=["calls"]), "supportedCustomMetrics", None),
+            (self._RecordingReader(metrics={"calls": 1}), "supportedCustomMetrics", None),
+            (self._RecordingReader(metrics={1: "calls"}), "supportedCustomMetrics", None),
+        ]
+        for reader, method, supported_types in cases:
+            with self.subTest(method=method, reader=reader.__dict__):
+                with self.assertRaises(PySparkValueError) as pe:
+                    planned, _, _, plan = self._plan_select(reader, candidates)
+                    if plan is None:
+                        self._plan_finish(planned, required)
+                self.assertEqual(pe.exception.getCondition(), "DATA_SOURCE_INVALID_RETURN_TYPE")
+                parameters = pe.exception.getMessageParameters()
+                self.assertEqual(parameters["name"], f"{type(reader).__name__}.{method}")
+                self.assertEqual(
+                    parameters["supported_types"], supported_types or "dict of str to str"
+                )
 
     def test_plan_lookup_validates_what_the_reader_returns(self):
         from pyspark.errors import PySparkAssertionError, PySparkValueError
