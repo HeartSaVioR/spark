@@ -92,7 +92,7 @@ class PythonDataSourceV2 extends NamedTableProvider {
       schema: StructType,
       partitioning: Array[Transform],
       properties: java.util.Map[String, String]): Table = {
-    new PythonTable(this, shortName, schema)
+    new PythonTable(this, shortName, schema, new CaseInsensitiveStringMap(properties))
   }
 
   override def supportsExternalMetadata(): Boolean = true

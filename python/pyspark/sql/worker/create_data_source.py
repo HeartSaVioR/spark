@@ -51,7 +51,10 @@ def _main(infile: IO, outfile: IO) -> None:
     - a dictionary of options in string.
 
     This process then creates a `DataSource` instance using the above information and
-    sends the pickled instance as well as the schema back to the JVM.
+    sends the pickled instance as well as the schema back to the JVM. After the schema, it
+    sends two flags (1 or 0), from which the JVM derives the capabilities of the table:
+    whether the data source class overrides `lookupReader()`, and whether it overrides
+    `reader()`.
     """
     # Receive the data source class.
     data_source_cls = read_command(pickleSer, infile)
@@ -137,6 +140,11 @@ def _main(infile: IO, outfile: IO) -> None:
     else:
         write_int(0, outfile)
         write_with_length(schema.json().encode("utf-8"), outfile)
+
+    # Return whether the data source serves lookups and batch reads. Both are detected on the
+    # class, by whether it overrides the method, so that no reader is created to find out.
+    write_int(int(data_source_cls.lookupReader is not DataSource.lookupReader), outfile)
+    write_int(int(data_source_cls.reader is not DataSource.reader), outfile)
 
 
 def main(infile: IO, outfile: IO) -> None:

@@ -202,6 +202,11 @@
       "<type>.pushFilters() returned filters that are not part of the input. Make sure that each returned filter is one of the input filters by reference. Input filters: <input>. Extraneous filters: <extraneous>."
     ]
   },
+  "DATA_SOURCE_EXTRANEOUS_LOOKUP_PREDICATES": {
+    "message": [
+      "<type>.selectLookupPredicates() returned predicates that are not candidates. Make sure that each returned predicate is one of the candidates by reference. Candidates: <candidates>. Extraneous predicates: <extraneous>."
+    ]
+  },
   "DATA_SOURCE_INVALID_RETURN_TYPE": {
     "message": [
       "Unsupported return type ('<type>') from Python data source '<name>'. Expected types: <supported_types>."

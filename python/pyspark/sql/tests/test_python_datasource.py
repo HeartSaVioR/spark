@@ -33,6 +33,7 @@ from pyspark.sql.datasource import (
     CaseInsensitiveDict,
     DataSource,
     DataSourceArrowWriter,
+    DataSourceLookupReader,
     DataSourceReader,
     DataSourceWriter,
     EqualNullSafe,
@@ -163,6 +164,368 @@ class PythonDataSourceWorkerUtilsTests(unittest.TestCase):
 
         self.assertEqual(pe.exception.getCondition(), "UNSUPPORTED_FILTER")
         self.assertEqual(pe.exception.getMessageParameters(), {"name": "UnknownFilter"})
+
+
+@unittest.skipIf(not have_pyarrow, pyarrow_requirement_message)
+class PythonDataSourceLookupPlanningTests(unittest.TestCase):
+    """
+    Tests of the driver-side lookup planning workers, run without a Spark session: the
+    capability flags of `create_data_source` and the lookup planning of `plan_data_source_lookup`.
+    """
+
+    @staticmethod
+    def _write_utf8(value, infile):
+        from pyspark.serializers import write_with_length
+
+        write_with_length(value.encode("utf-8"), infile)
+
+    @staticmethod
+    def _read_utf8(outfile):
+        from pyspark.serializers import read_int
+
+        return outfile.read(read_int(outfile)).decode("utf-8")
+
+    def _create_flags(self, data_source_cls):
+        """Runs `create_data_source` and returns its (lookupReader, reader) override flags."""
+        from pyspark.serializers import CloudPickleSerializer, read_int, write_int
+
+        with mock.patch.dict(os.environ, {"SPARK_PYTHON_RUNTIME": "PYTHON_WORKER"}):
+            from pyspark.sql.worker import create_data_source
+
+        infile = io.BytesIO()
+        CloudPickleSerializer()._write_with_length(data_source_cls, infile)
+        self._write_utf8(data_source_cls.name(), infile)
+        infile.write(b"\x00")  # no user-specified schema
+        write_int(0, infile)  # no options
+        infile.seek(0)
+        outfile = io.BytesIO()
+        create_data_source._main(infile, outfile)
+
+        outfile.seek(0)
+        outfile.read(read_int(outfile))  # the pickled data source
+        read_int(outfile)  # whether the schema is a DDL string
+        self._read_utf8(outfile)  # the schema
+        return read_int(outfile), read_int(outfile)
+
+    def _plan_lookup(self, reader, candidates, filters=(), filter_pushdown=True, arrow=False):
+        """
+        Runs `plan_data_source_lookup` with a data source whose `lookupReader()` returns `reader`,
+        and returns the planned reader, the Arrow flag, the pushed filter indices, the selected
+        candidate indices and the maximum number of parameter rows per request.
+        """
+        from pyspark.serializers import CloudPickleSerializer, read_int
+
+        with mock.patch.dict(os.environ, {"SPARK_PYTHON_RUNTIME": "PYTHON_WORKER"}):
+            from pyspark.sql.worker import plan_data_source_lookup
+
+        class LookupDataSource(DataSource):
+            def lookupReader(self, schema):
+                return reader
+
+        schema = StructType().add("id", "long").add("tier", "integer")
+        infile = io.BytesIO()
+        CloudPickleSerializer()._write_with_length(LookupDataSource(options={}), infile)
+        self._write_utf8(schema.json(), infile)
+        self._write_utf8(json.dumps(list(filters)), infile)
+        self._write_utf8(json.dumps(candidates), infile)
+        infile.write(b"\x01" if filter_pushdown else b"\x00")
+        infile.seek(0)
+        outfile = io.BytesIO()
+        plan_data_source_lookup._main(infile, outfile)
+
+        outfile.seek(0)
+        planned = CloudPickleSerializer().loads(outfile.read(read_int(outfile)))
+        is_arrow = read_int(outfile)
+        pushed = [read_int(outfile) for _ in range(read_int(outfile))]
+        selected = [read_int(outfile) for _ in range(read_int(outfile))]
+        max_rows = read_int(outfile)
+        self.assertEqual(outfile.read(), b"")
+        return planned, is_arrow, pushed, selected, max_rows
+
+    @staticmethod
+    def _candidate(op, column, data_type='"long"'):
+        return {"op": op, "columnPath": [column], "dataType": data_type}
+
+    class _SelectingReader(DataSourceLookupReader):
+        """Records the candidates and selects them with `select`, a function of the candidates."""
+
+        def __init__(self, select):
+            self.select = select
+            self.candidates = None
+
+        def selectLookupPredicates(self, candidates):
+            self.candidates = candidates
+            return self.select(candidates)
+
+        def lookup(self, parameters):
+            return iter([])
+
+    def test_create_data_source_reports_lookup_and_batch_read_support(self):
+        class PlainDataSource(DataSource):
+            @classmethod
+            def name(cls):
+                return "plain"
+
+            def schema(self):
+                return "id INT"
+
+            def reader(self, schema): ...
+
+        class HintModeDataSource(PlainDataSource):
+            @classmethod
+            def name(cls):
+                return "hint_mode"
+
+            def lookupReader(self, schema): ...
+
+        class LookupOnlyDataSource(DataSource):
+            @classmethod
+            def name(cls):
+                return "lookup_only"
+
+            def schema(self):
+                return "id INT"
+
+            def lookupReader(self, schema): ...
+
+        class WriteOnlyDataSource(DataSource):
+            @classmethod
+            def name(cls):
+                return "write_only"
+
+            def schema(self):
+                return "id INT"
+
+            def writer(self, schema, overwrite): ...
+
+        # A subclass inherits the methods that its parent overrides.
+        class InheritedHintModeDataSource(HintModeDataSource):
+            @classmethod
+            def name(cls):
+                return "inherited_hint_mode"
+
+        for data_source_cls, flags in [
+            (PlainDataSource, (0, 1)),
+            (HintModeDataSource, (1, 1)),
+            (LookupOnlyDataSource, (1, 0)),
+            (WriteOnlyDataSource, (0, 0)),
+            (InheritedHintModeDataSource, (1, 1)),
+        ]:
+            with self.subTest(data_source=data_source_cls.__name__):
+                self.assertEqual(self._create_flags(data_source_cls), flags)
+
+    def test_plan_lookup_decodes_every_candidate_shape(self):
+        from pyspark.sql.datasource import LookupParameter
+        from pyspark.sql.types import DateType, DecimalType, LongType, StringType
+
+        ops = [
+            ("=", EqualTo, '"long"', LongType()),
+            ("<=>", EqualNullSafe, '"string"', StringType()),
+            ("<", LessThan, '"date"', DateType()),
+            ("<=", LessThanOrEqual, '"decimal(10,2)"', DecimalType(10, 2)),
+            (">", GreaterThan, '"long"', LongType()),
+            (">=", GreaterThanOrEqual, '"long"', LongType()),
+        ]
+        reader = self._SelectingReader(lambda candidates: list(reversed(candidates)))
+        planned, _, _, selected, _ = self._plan_lookup(
+            reader, [self._candidate(op, "id", json_type) for op, _, json_type, _ in ops]
+        )
+        # The selection keeps the reader's order.
+        self.assertEqual(selected, [5, 4, 3, 2, 1, 0])
+        self.assertEqual(len(planned.candidates), len(ops))
+        for candidate, (op, filter_cls, _, data_type) in zip(planned.candidates, ops):
+            with self.subTest(op=op):
+                self.assertIs(type(candidate), filter_cls)
+                self.assertEqual(candidate.attribute, ("id",))
+                self.assertIsInstance(candidate.value, LookupParameter)
+                self.assertEqual(candidate.value.dataType, data_type)
+
+    def test_plan_lookup_matches_selected_candidates_by_identity(self):
+        from pyspark.errors import PySparkValueError
+        from pyspark.sql.datasource import LookupParameter
+        from pyspark.sql.types import LongType
+
+        # Two candidates of the same shape, as from `t.id = s.a AND t.id = s.b`, are distinct.
+        candidates = [self._candidate("=", "id"), self._candidate("=", "id")]
+        _, _, _, selected, _ = self._plan_lookup(
+            self._SelectingReader(lambda candidates: [candidates[1]]), candidates
+        )
+        self.assertEqual(selected, [1])
+
+        # A duplicate selection is passed on for the JVM to reject.
+        _, _, _, selected, _ = self._plan_lookup(
+            self._SelectingReader(lambda candidates: [candidates[0], candidates[0]]), candidates
+        )
+        self.assertEqual(selected, [0, 0])
+
+        # An empty selection too.
+        _, _, _, selected, _ = self._plan_lookup(
+            self._SelectingReader(lambda candidates: []), candidates
+        )
+        self.assertEqual(selected, [])
+
+        # A predicate of the same shape that is not one of the candidates is rejected.
+        foreign = EqualTo(("id",), LookupParameter(LongType()))
+        with self.assertRaises(PySparkValueError) as pe:
+            self._plan_lookup(self._SelectingReader(lambda candidates: [foreign]), candidates)
+        self.assertEqual(pe.exception.getCondition(), "DATA_SOURCE_EXTRANEOUS_LOOKUP_PREDICATES")
+        self.assertEqual(pe.exception.getMessageParameters()["extraneous"], str([foreign]))
+
+    def test_plan_lookup_pushes_filters_before_selecting_predicates(self):
+        class FilteringReader(DataSourceLookupReader):
+            def __init__(self):
+                # The planning calls, in order. The planned reader is a copy that carries them.
+                self.calls = []
+                self.pushed = None
+
+            def pushFilters(self, filters):
+                self.calls.append("pushFilters")
+                self.pushed = [f for f in filters if isinstance(f, IsNotNull)]
+                return [f for f in filters if not isinstance(f, IsNotNull)]
+
+            def selectLookupPredicates(self, candidates):
+                self.calls.append("selectLookupPredicates")
+                return candidates
+
+            def maxParameterRowsPerRequest(self):
+                self.calls.append("maxParameterRowsPerRequest")
+                return 10
+
+            def lookup(self, parameters):
+                return iter([])
+
+        filters = [
+            {"name": "IsNull", "columnPath": ["tier"], "isNegated": False},
+            {"name": "IsNotNull", "columnPath": ["tier"], "isNegated": False},
+        ]
+        planned, _, pushed, selected, max_rows = self._plan_lookup(
+            FilteringReader(), [self._candidate("=", "id")], filters=filters
+        )
+        self.assertEqual(
+            planned.calls, ["pushFilters", "selectLookupPredicates", "maxParameterRowsPerRequest"]
+        )
+        self.assertEqual(pushed, [1])
+        self.assertEqual(selected, [0])
+        self.assertEqual(max_rows, 10)
+        # The planned reader carries the state that the planning methods set.
+        self.assertEqual(planned.pushed, [IsNotNull(("tier",))])
+
+        # pushFilters is not called when there are no filters.
+        planned, _, pushed, _, _ = self._plan_lookup(
+            FilteringReader(), [self._candidate("=", "id")]
+        )
+        self.assertEqual(planned.calls, ["selectLookupPredicates", "maxParameterRowsPerRequest"])
+        self.assertEqual(pushed, [])
+
+    def test_plan_lookup_rejects_push_filters_when_pushdown_is_disabled(self):
+        from pyspark.errors import PySparkAssertionError
+
+        class FilteringReader(self._SelectingReader):
+            def pushFilters(self, filters):
+                return filters
+
+        with self.assertRaises(PySparkAssertionError) as pe:
+            self._plan_lookup(
+                FilteringReader(lambda candidates: candidates),
+                [self._candidate("=", "id")],
+                filter_pushdown=False,
+            )
+        self.assertEqual(pe.exception.getCondition(), "DATA_SOURCE_PUSHDOWN_DISABLED")
+        self.assertEqual(
+            pe.exception.getMessageParameters(),
+            {
+                "type": "FilteringReader",
+                "method": "pushFilters",
+                "conf": "spark.sql.python.filterPushdown.enabled",
+            },
+        )
+
+        # A reader that does not override pushFilters plans with pushdown disabled. A method
+        # named pushLimit is not a pushdown method of a lookup reader.
+        class LimitReader(self._SelectingReader):
+            def pushLimit(self, limit):
+                return True
+
+        _, _, pushed, selected, _ = self._plan_lookup(
+            LimitReader(lambda candidates: candidates),
+            [self._candidate("=", "id")],
+            filter_pushdown=False,
+        )
+        self.assertEqual((pushed, selected), ([], [0]))
+
+    def test_plan_lookup_reports_the_reader_form_and_request_size(self):
+        from pyspark.sql.datasource import DataSourceArrowLookupReader
+
+        class ArrowReader(DataSourceArrowLookupReader):
+            def selectLookupPredicates(self, candidates):
+                return candidates
+
+            def lookup(self, parameters):
+                return iter([])
+
+        class SizedReader(self._SelectingReader):
+            def __init__(self, max_rows):
+                super().__init__(lambda candidates: candidates)
+                self.max_rows = max_rows
+
+            def maxParameterRowsPerRequest(self):
+                return self.max_rows
+
+        candidates = [self._candidate("=", "id")]
+        # The default is 1000, Spark's own cap.
+        _, is_arrow, _, _, max_rows = self._plan_lookup(
+            self._SelectingReader(lambda candidates: candidates), candidates
+        )
+        self.assertEqual((is_arrow, max_rows), (0, 1000))
+        _, is_arrow, _, _, max_rows = self._plan_lookup(ArrowReader(), candidates)
+        self.assertEqual((is_arrow, max_rows), (1, 1000))
+        # The JVM rejects a value that is not positive; a value out of the range of a Java int
+        # keeps its sign.
+        for value, expected in [(0, 0), (-1, -1), (2**40, 2**31 - 1), (-(2**40), -(2**31))]:
+            with self.subTest(value=value):
+                _, _, _, _, max_rows = self._plan_lookup(SizedReader(value), candidates)
+                self.assertEqual(max_rows, expected)
+
+    def test_plan_lookup_validates_what_the_reader_returns(self):
+        from pyspark.errors import PySparkAssertionError, PySparkValueError
+
+        candidates = [self._candidate("=", "id")]
+
+        with self.assertRaises(PySparkAssertionError) as pe:
+            self._plan_lookup(object(), candidates)
+        self.assertEqual(pe.exception.getCondition(), "DATA_SOURCE_TYPE_MISMATCH")
+
+        for selection in [None, iter([]), "id"]:
+            with self.subTest(selection=selection):
+                with self.assertRaises(PySparkValueError) as pe:
+                    self._plan_lookup(self._SelectingReader(lambda _: selection), candidates)
+                self.assertEqual(pe.exception.getCondition(), "DATA_SOURCE_INVALID_RETURN_TYPE")
+                self.assertEqual(
+                    pe.exception.getMessageParameters()["name"],
+                    "_SelectingReader.selectLookupPredicates",
+                )
+
+        class SizedReader(self._SelectingReader):
+            def __init__(self, max_rows):
+                super().__init__(lambda candidates: candidates)
+                self.max_rows = max_rows
+
+            def maxParameterRowsPerRequest(self):
+                return self.max_rows
+
+        for value in [True, "5", 5.0, None]:
+            with self.subTest(value=value):
+                with self.assertRaises(PySparkValueError) as pe:
+                    self._plan_lookup(SizedReader(value), candidates)
+                self.assertEqual(pe.exception.getCondition(), "DATA_SOURCE_INVALID_RETURN_TYPE")
+                self.assertEqual(
+                    pe.exception.getMessageParameters(),
+                    {
+                        "type": type(value).__name__,
+                        "name": "SizedReader.maxParameterRowsPerRequest",
+                        "supported_types": "int",
+                    },
+                )
 
 
 @unittest.skipIf(not have_pyarrow, pyarrow_requirement_message)

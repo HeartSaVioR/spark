@@ -34,7 +34,7 @@ from typing import (
 from pyspark.errors import PySparkNotImplementedError
 from pyspark.sql import Row
 from pyspark.sql.streaming.datasource import ReadAllAvailable, ReadLimit
-from pyspark.sql.types import StructType
+from pyspark.sql.types import DataType, StructType
 
 if TYPE_CHECKING:
     from pyarrow import RecordBatch
@@ -44,6 +44,8 @@ if TYPE_CHECKING:
 __all__ = [
     "DataSource",
     "DataSourceReader",
+    "DataSourceLookupReader",
+    "DataSourceArrowLookupReader",
     "DataSourceStreamReader",
     "DataSourceWriter",
     "DataSourceArrowWriter",
@@ -67,6 +69,7 @@ __all__ = [
     "StringStartsWith",
     "StringEndsWith",
     "StringContains",
+    "LookupParameter",
 ]
 
 
@@ -262,6 +265,43 @@ class DataSource(ABC):
             messageParameters={"feature": "streamReader"},
         )
 
+    def lookupReader(self, schema: StructType) -> "DataSourceLookupReader":
+        """
+        Returns a :class:`DataSourceLookupReader` instance that serves lookup joins on this
+        data source.
+
+        The implementation is required for data sources that Spark reads by lookups, as the
+        static side of a stream-static join. For each batch of stream rows, Spark then sends
+        the join keys to the reader and joins the rows that it returns, instead of reading the
+        whole data source.
+
+        Spark detects lookup support by whether the data source class overrides this method:
+
+        - A data source that overrides both :meth:`reader` and this method serves batch reads
+          and lookups. Spark reads it by lookups only in a join whose lookup side carries the
+          `EXTERNAL_LOOKUP` hint, such as ``df.hint("EXTERNAL_LOOKUP")``, and by batch reads
+          otherwise.
+        - A data source that overrides this method but not :meth:`reader` is lookup-only.
+          Spark reads it by lookups in every stream-static join, with no hint, and rejects a
+          batch read of it.
+
+        .. versionadded:: 4.5.0
+
+        Parameters
+        ----------
+        schema : :class:`StructType`
+            The schema of the data to be looked up.
+
+        Returns
+        -------
+        reader : :class:`DataSourceLookupReader`
+            A lookup reader instance for this data source.
+        """
+        raise PySparkNotImplementedError(
+            errorClass="NOT_IMPLEMENTED",
+            messageParameters={"feature": "lookupReader"},
+        )
+
 
 ColumnPath = Tuple[str, ...]
 """
@@ -276,7 +316,9 @@ For example, `("a", "b", "c")` represents the column `a.b.c`.
 @dataclass(frozen=True)
 class Filter(ABC):
     """
-    The base class for filters used for filter pushdown.
+    The base class for filters used for filter pushdown, and for the candidate predicates
+    that :meth:`DataSourceLookupReader.selectLookupPredicates` receives. In a candidate, the
+    value is a :class:`LookupParameter` rather than a literal.
 
     .. versionadded:: 4.1.0
 
@@ -470,6 +512,27 @@ class StringContains(Filter):
 
     attribute: ColumnPath
     value: str
+
+
+@dataclass(frozen=True, eq=False)
+class LookupParameter:
+    """
+    A value that Spark binds at run time in a candidate lookup predicate, such as the `?` in
+    `tenant = ?`. Its values arrive in :meth:`DataSourceLookupReader.lookup`.
+
+    Each candidate predicate has its own instance, and two instances are never equal, so two
+    candidates of the same shape, such as `id = ?` from `t.id = s.a AND t.id = s.b`, are
+    distinct.
+
+    .. versionadded:: 4.5.0
+
+    Attributes
+    ----------
+    dataType : :class:`DataType`
+        The Spark SQL data type of the value.
+    """
+
+    dataType: DataType
 
 
 class InputPartition:
@@ -1060,6 +1123,256 @@ class SimpleDataSourceStreamReader(ABC):
         ----------
         end : dict
             The latest offset that the streaming query has processed for this source.
+        """
+        ...
+
+
+class DataSourceLookupReader(ABC):
+    """
+    A base class for data source lookup readers. A lookup reader serves lookup joins: for each
+    batch of stream rows, Spark sends the join keys to it and joins the rows that it returns.
+
+    Spark plans the lookup on the driver with :meth:`pushFilters`,
+    :meth:`selectLookupPredicates` and :meth:`maxParameterRowsPerRequest`, in that order. It then
+    pickles the reader and, on the executors, calls :meth:`lookup` and :meth:`close` on a copy
+    of it per input partition. So the reader must stay picklable, and changes that the planning
+    methods make to `self` are visible to :meth:`lookup`. Create connections and other
+    resources lazily, in the first :meth:`lookup` call, not in `__init__` or in a planning
+    method.
+
+    For each parameter row, :meth:`lookup` must return every stored row that passes the filters
+    that :meth:`pushFilters` reports as pushed and satisfies all selected predicates under Spark
+    semantics, with no cap on the number of rows. Spark cannot recover a missing row. Spark
+    evaluates every selected predicate and every lookup-side filter again on each returned row
+    and drops the rows that fail them, so extra rows are harmless.
+
+    The result of a lookup must depend only on its parameter row: Spark may reuse it for an equal
+    parameter row, and may send a request again when it retries a task. Any exception that the
+    reader raises fails the task; a failure is never taken as a miss.
+
+    .. versionadded:: 4.5.0
+
+    Examples
+    --------
+    A lookup reader over a dictionary, keyed by the `id` column:
+
+    >>> class DictLookupReader(DataSourceLookupReader):
+    ...     def __init__(self, rows):
+    ...         self.rows = rows  # {id: (id, name)}
+    ...
+    ...     def selectLookupPredicates(self, candidates):
+    ...         return [c for c in candidates
+    ...                 if isinstance(c, EqualTo) and c.attribute == ("id",)][:1]
+    ...
+    ...     def lookup(self, parameters):
+    ...         for ordinal, (key,) in enumerate(parameters):
+    ...             if key in self.rows:
+    ...                 yield ordinal, self.rows[key]
+    """
+
+    def pushFilters(self, filters: List["Filter"]) -> Iterable["Filter"]:
+        """
+        Called with the filters on lookup-side columns that Spark can translate, such as
+        `t.tier >= 2`, before :meth:`selectLookupPredicates`.
+
+        The list of filters should be interpreted as the AND of the elements. The filters are
+        the same classes that :meth:`DataSourceReader.pushFilters` receives. Spark calls this
+        method only when `spark.sql.python.filterPushdown.enabled` is true, and fails the query
+        if the reader overrides it while the configuration is false.
+
+        By default, it returns all filters, indicating that no filters are pushed down.
+
+        Unlike a batch read, Spark evaluates every lookup-side filter again on the returned
+        rows, also the filters that this method reports as pushed. A pushed filter only lets the
+        reader omit the rows that fail it.
+
+        Parameters
+        ----------
+        filters : list of :class:`Filter`\\s
+
+        Returns
+        -------
+        iterable of :class:`Filter`\\s
+            Filters that the reader does not apply. Every returned filter must be one of the
+            input filters by reference.
+
+        Side effects
+        ------------
+        This method is allowed to modify `self`. The object must remain picklable.
+        Modifications to `self` are visible to the :meth:`lookup` method.
+        """
+        return filters
+
+    @abstractmethod
+    def selectLookupPredicates(self, candidates: List["Filter"]) -> List["Filter"]:
+        """
+        Selects the candidate predicates that this reader serves as one lookup access path.
+
+        Each candidate is an :class:`EqualTo`, :class:`EqualNullSafe`, :class:`GreaterThan`,
+        :class:`GreaterThanOrEqual`, :class:`LessThan` or :class:`LessThanOrEqual` filter whose
+        `attribute` is a top-level column of the lookup side, such as `("id",)`, and whose
+        `value` is a :class:`LookupParameter`. The list is never empty. When the query writes
+        the lookup column on the right, Spark flips the operator, so `s.ts < t.event_time`
+        arrives as `GreaterThan(("event_time",), LookupParameter(...))`.
+
+        Spark offers `=` and `<=>` only on columns of an integral type, BOOLEAN, DECIMAL, DATE,
+        TIMESTAMP, TIMESTAMP_NTZ, BINARY, or a STRING or VARCHAR whose collation compares bytes.
+        It offers `<`, `<=`, `>` and `>=` only on columns of an integral type, DECIMAL, DATE,
+        TIMESTAMP or TIMESTAMP_NTZ. It never offers a predicate on FLOAT, DOUBLE, CHAR or a
+        complex type. It also offers an equality of a column with a constant from a filter, such
+        as the constant tenant of a composite key, whether or not :meth:`pushFilters` accepted
+        it.
+
+        Selecting a range predicate whose value reads a stream column makes every request hold
+        exactly one parameter row, and turns off Spark's lookup cache for that join. Leave such
+        a range unselected when the equality predicates alone serve the lookup well; Spark still
+        applies it to the returned rows.
+
+        Spark calls this method at most once per planning pass, after :meth:`pushFilters`. It
+        may also plan when a streaming query starts and discard the result.
+
+        Parameters
+        ----------
+        candidates : list of :class:`Filter`\\s
+            The candidate predicates, each with a :class:`LookupParameter` value.
+
+        Returns
+        -------
+        list of :class:`Filter`\\s
+            The selected candidates, in the order of the fields of a parameter row: field `i` of
+            every parameter row that :meth:`lookup` receives is the value for the `i`-th returned
+            predicate. Every returned predicate must be one of the candidates by reference, with
+            no duplicates. An empty list means that no access path fits, and the query fails.
+            Do not select a predicate that the reader cannot evaluate exactly as Spark does.
+
+        Side effects
+        ------------
+        This method is allowed to modify `self`. The object must remain picklable.
+        Modifications to `self` are visible to the :meth:`lookup` method.
+
+        Examples
+        --------
+        With the candidates `[tenant = ?, event_time >= ?, event_time < ?, region = ?]`, a
+        reader that returns `[event_time >= ?, tenant = ?]` receives parameter rows of the form
+        `(event_time lower bound, tenant)`. Spark evaluates `event_time < ?` and `region = ?`
+        itself on the returned rows.
+
+        >>> def selectLookupPredicates(self, candidates):
+        ...     by_column = {c.attribute: c for c in candidates if isinstance(c, EqualTo)}
+        ...     if ("tenant",) in by_column and ("user_id",) in by_column:
+        ...         return [by_column[("tenant",)], by_column[("user_id",)]]
+        ...     return []
+        """
+        ...
+
+    def maxParameterRowsPerRequest(self) -> int:
+        """
+        Returns the maximum number of parameter rows that one :meth:`lookup` call receives.
+
+        Spark never sends more parameter rows in one request. Spark also caps a request at 1000
+        parameter rows, and by limits of its own, such as the size of a request in bytes. The
+        reader must return complete results for a request of that size, with no cap on the
+        number of result rows.
+
+        By default, it returns 1000, Spark's own cap, so Spark never splits a request for the
+        reader.
+
+        .. warning::
+            If your backend limits the number of values in one call (for example, the number of
+            `?` markers in a SQL statement, or the keys of one multi-get), override this method
+            and return a number that fits, counting every selected predicate. A request with
+            more values than the backend accepts fails the task.
+
+        Returns
+        -------
+        int
+            A positive number of parameter rows.
+        """
+        return 1000
+
+    @abstractmethod
+    def lookup(self, parameters: List[Tuple]) -> Iterator[Tuple[int, Union[Tuple, Row]]]:
+        """
+        Looks up the stored rows that match each of the given parameter rows.
+
+        Spark calls this method on an executor once per request, in order, on the copy of the
+        reader that it unpickled for the input partition. Calls never overlap.
+
+        Parameters
+        ----------
+        parameters : list of tuples
+            Between 1 and :meth:`maxParameterRowsPerRequest` parameter rows. Field `i` of each
+            tuple is the value for the `i`-th predicate that :meth:`selectLookupPredicates`
+            returned. No two tuples are equal. Only the fields of `<=>` predicates can be
+            `None`; a `None` there matches a stored NULL.
+
+        Returns
+        -------
+        iterator of (int, tuple or :class:`Row`) pairs
+            One `(ordinal, row)` pair per result row, in any order. `ordinal` is the position of
+            the matched parameter row in `parameters`. `row` is a tuple in the order of the
+            read schema, or a :class:`Row`, as :meth:`DataSourceReader.read` yields. An ordinal
+            may repeat, for several matching rows; an ordinal that does not appear is a miss. A
+            stored row that matches several parameter rows is returned once per ordinal.
+
+        Notes
+        -----
+        Every returned row must carry the stored values of the columns that the selected
+        predicates read. Do not keep `parameters` after the generator ends. Spark may stop
+        reading the result early, for example when a semi join has decided every stream row.
+        It then closes the generator, so `try`/`finally` and `with` blocks run.
+
+        Examples
+        --------
+        >>> def lookup(self, parameters):
+        ...     for ordinal, (user_id,) in enumerate(parameters):
+        ...         for row in self.backend.get(user_id):
+        ...             yield ordinal, row
+        """
+        ...
+
+    def close(self) -> None:
+        """
+        Releases the resources of this reader, such as connections.
+
+        Spark calls this method on an executor once on each copy of the reader, after its last
+        :meth:`lookup` call, when the task ends normally. When the task is killed, Spark may end
+        the Python worker without calling it, so do not rely on it for correctness.
+        """
+        ...
+
+
+class DataSourceArrowLookupReader(DataSourceLookupReader):
+    """
+    A base class for data source lookup readers that exchange data as PyArrow `RecordBatch`
+    objects.
+
+    Unlike :class:`DataSourceLookupReader`, whose :meth:`lookup` takes and yields Python tuples,
+    this class takes the parameter rows as one `RecordBatch` and yields its results as
+    `RecordBatch` objects. It can offer better performance when the backend works with Arrow.
+    Planning, and the rules for the results, are the same as for
+    :class:`DataSourceLookupReader`.
+
+    .. versionadded:: 4.5.0
+    """
+
+    @abstractmethod
+    def lookup(self, parameters: "RecordBatch") -> Iterator["RecordBatch"]:
+        """
+        Looks up the stored rows that match each of the given parameter rows.
+
+        Parameters
+        ----------
+        parameters : :class:`RecordBatch`
+            Between 1 and :meth:`maxParameterRowsPerRequest` parameter rows, with one column per
+            selected predicate, named `param_0`, `param_1`, and so on. Row `i` has ordinal `i`.
+
+        Returns
+        -------
+        iterator of :class:`RecordBatch`\\es
+            The result rows. Column 0 is the ordinal of the matched parameter row, of any
+            integer type, with no nulls. The other columns match the read schema by name and
+            type, as the batches of :meth:`DataSourceReader.read` must.
         """
         ...
 
