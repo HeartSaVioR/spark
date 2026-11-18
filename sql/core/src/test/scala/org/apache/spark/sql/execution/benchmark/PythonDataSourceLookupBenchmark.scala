@@ -20,13 +20,17 @@ package org.apache.spark.sql.execution.benchmark
 import java.io.File
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
+import java.util.concurrent.{ConcurrentLinkedQueue, TimeUnit}
+import java.util.concurrent.locks.LockSupport
 
 import scala.collection.mutable
+import scala.jdk.CollectionConverters._
 
+import org.apache.spark.SparkEnv
 import org.apache.spark.benchmark.Benchmark
 import org.apache.spark.internal.config.Python.PYTHON_WORKER_REUSE
 import org.apache.spark.internal.config.UI.UI_ENABLED
-import org.apache.spark.sql.{DataFrame, Encoders, SparkSession}
+import org.apache.spark.sql.{DataFrame, Encoder, Encoders, ForeachWriter, SparkSession}
 import org.apache.spark.sql.IntegratedUDFTestUtils.{createUserDefinedPythonDataSource, pandasVer, pyarrowVer, pythonVer, shouldTestPandasUDFs}
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.GenericInternalRow
@@ -36,16 +40,21 @@ import org.apache.spark.sql.connector.ExternalLookupSelection
 import org.apache.spark.sql.connector.catalog.{SupportsRead, Table, TableCapability, TableProvider}
 import org.apache.spark.sql.connector.expressions.{NamedReference, Transform}
 import org.apache.spark.sql.connector.expressions.filter.Predicate
-import org.apache.spark.sql.connector.read.{ExternalLookup, ExternalLookupReader, ExternalLookupReaderFactory, ExternalLookupResultCursor, Scan, ScanBuilder, SupportsExternalLookup}
+import org.apache.spark.sql.connector.read.{ExternalLookup, ExternalLookupReader, ExternalLookupReaderFactory, ExternalLookupResultCursor, InputPartition, PartitionReader, PartitionReaderFactory, Scan, ScanBuilder, SupportsExternalLookup}
+import org.apache.spark.sql.connector.read.streaming.{PartitionOffset, SupportsRealTimeRead}
+import org.apache.spark.sql.connector.read.streaming.SupportsRealTimeRead.RecordStatus
 import org.apache.spark.sql.execution.SQLExecution
+import org.apache.spark.sql.execution.datasources.v2.LowLatencyClock
 import org.apache.spark.sql.execution.joins.ExternalLookupJoinExec
-import org.apache.spark.sql.execution.streaming.runtime.{MemoryStream, StreamingQueryWrapper}
+import org.apache.spark.sql.execution.streaming.RealTimeTrigger
+import org.apache.spark.sql.execution.streaming.runtime.{ContinuousRecordPartitionOffset, GetRecord, MemoryStream, StreamingQueryWrapper}
+import org.apache.spark.sql.execution.streaming.sources.{LowLatencyMemoryStream, LowLatencyMemoryStreamInputPartition}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.streaming.StreamingQuery
 import org.apache.spark.sql.types.StructType
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
 import org.apache.spark.unsafe.types.UTF8String
-import org.apache.spark.util.Utils
+import org.apache.spark.util.{RpcUtils, Utils}
 
 /**
  * Benchmark of streaming lookup joins with a Python data source, against the same workload on
@@ -72,8 +81,8 @@ import org.apache.spark.util.Utils
  *      SPARK_GENERATE_BENCHMARK_FILES=1 build/sbt "sql/Test/runMain <this class>"
  *      Results will be written to "benchmarks/PythonDataSourceLookupBenchmark-results.txt".
  * }}}
- * The arguments, if any, name the groups to run: requestSize, matches, cardinality, latency and
- * planning.
+ * The arguments, if any, name the groups to run: requestSize, matches, cardinality, latency,
+ * planning, realTime and overhead.
  */
 object PythonDataSourceLookupBenchmark extends SqlBasedBenchmark {
   private val pythonSourceName = "benchmark_python_lookup"
@@ -94,6 +103,7 @@ object PythonDataSourceLookupBenchmark extends SqlBasedBenchmark {
        |        self.form = options.get("form", "tuple")
        |        self.marker_dir = options.get("markerDir")
        |        self.marked = False
+       |        self.max_request = 0
        |
        |    def selectLookupPredicates(self, candidates):
        |        # Records each planning call, on the driver.
@@ -114,6 +124,11 @@ object PythonDataSourceLookupBenchmark extends SqlBasedBenchmark {
        |                f.write(type(value).__name__)
        |
        |    def lookup(self, parameters):
+       |        if self.marker_dir and len(parameters) > self.max_request:
+       |            # Records the largest request of this reader so far, in a file of its worker.
+       |            self.max_request = len(parameters)
+       |            with open(os.path.join(self.marker_dir, f"request-{os.getpid()}"), "w") as f:
+       |                f.write(str(self.max_request))
        |        m = self.matches
        |        if m == 0:
        |            return
@@ -175,7 +190,11 @@ object PythonDataSourceLookupBenchmark extends SqlBasedBenchmark {
   /** A lookup source of the benchmark. */
   private case class Source(name: String, format: String, options: Map[String, String]) {
     def isPython: Boolean = format == pythonSourceName
+    def isJoin: Boolean = format.nonEmpty
   }
+
+  /** The stream into the sink, with no lookup join: the baseline of the join's own cost. */
+  private val noJoin = Source("No lookup join", "", Map.empty)
 
   private def sources(matches: Int, maxRows: Int): Seq[Source] = {
     val options = Map("matches" -> matches.toString, "maxRows" -> maxRows.toString)
@@ -185,24 +204,41 @@ object PythonDataSourceLookupBenchmark extends SqlBasedBenchmark {
       Source("Python, RecordBatches", pythonSourceName, options + ("form" -> "batch")))
   }
 
-  /** A running query that joins a stream of keys with a lookup source. */
-  private class LookupQuery(source: Source, markerDir: File) {
-    val input: MemoryStream[Long] = MemoryStream[Long](1)(Encoders.scalaLong, session.sqlContext)
+  /**
+   * A running query that joins a stream of keys, in `numPartitions` partitions, with a lookup
+   * source, or that writes the stream to the sink with no join.
+   */
+  private class LookupQuery(
+      source: Source,
+      markerDir: File,
+      ss: classic.SparkSession = session,
+      numPartitions: Int = 1) {
+    val input: MemoryStream[Long] =
+      MemoryStream[Long](numPartitions)(Encoders.scalaLong, ss.sqlContext)
     private val stream = input.toDF()
-    private val lookup: DataFrame = spark.read.format(source.format)
-      .options(source.options + ("markerDir" -> markerDir.getAbsolutePath)).load()
-    val query: StreamingQuery = stream.join(lookup, stream("value") === lookup("id"))
+    private val joined = if (!source.isJoin) stream else {
+      val lookup: DataFrame = ss.read.format(source.format)
+        .options(source.options + ("markerDir" -> markerDir.getAbsolutePath)).load()
+      stream.join(lookup, stream("value") === lookup("id"))
+    }
+    val query: StreamingQuery = joined
       .writeStream.format("noop")
       .queryName(s"python_lookup_benchmark_${queryCount.incrementAndGet()}")
       .start()
 
-    /** Runs one micro-batch of the keys; only the micro-batch is timed. */
-    def runBatch(keys: Seq[Long], timer: Benchmark.Timer): Unit = {
+    /** Runs one micro-batch of the keys; only the micro-batch is timed. Returns its time. */
+    def runBatch(keys: Seq[Long], timer: Benchmark.Timer): Long = {
       input.addData(keys)
+      val start = System.nanoTime()
       timer.startTiming()
       query.processAllAvailable()
       timer.stopTiming()
+      System.nanoTime() - start
     }
+
+    /** The number of stream rows of the last micro-batch, skipping progress events of idle time. */
+    def inputRows: Long = query.recentProgress.reverseIterator
+      .find(_.durationMs.containsKey("addBatch")).map(_.numInputRows).getOrElse(0L)
 
     /** The metrics of the lookup join in the last micro-batch. */
     def joinMetrics: Map[String, Long] = {
@@ -216,6 +252,15 @@ object PythonDataSourceLookupBenchmark extends SqlBasedBenchmark {
     def pythonPlans: Int = {
       val file = new File(markerDir, "plans")
       if (!file.exists()) 0 else Files.readAllLines(file.toPath).size()
+    }
+
+    /** The largest request of a Python reader, and the number of Python workers that served. */
+    def pythonRequests: (Int, Int) = {
+      val files =
+        Option(markerDir.listFiles()).toSeq.flatten.filter(_.getName.startsWith("request-"))
+      val sizes =
+        files.map(f => new String(Files.readAllBytes(f.toPath), StandardCharsets.UTF_8).trim.toInt)
+      (if (sizes.isEmpty) 0 else sizes.max, files.length)
     }
 
     /** The types of the first values that the Python readers yielded. */
@@ -233,38 +278,76 @@ object PythonDataSourceLookupBenchmark extends SqlBasedBenchmark {
 
   /**
    * Runs one throughput benchmark: each case joins micro-batches of `numRows` stream rows, with
-   * the keys `keys(i)`, with its source, and `check` validates the join metrics of the case.
+   * the keys `keys(i)`, with its source, and `check` validates the join metrics of the case. A
+   * case without a join writes the stream to the sink alone. With `ss` and `numPartitions`, the
+   * queries run in that session, on a stream of that many partitions. With `sustained`, it also
+   * reports the rows per second over all timed micro-batches of each case.
    */
   private def throughput(
       title: String,
       numRows: Int,
       cases: Seq[Source],
       keys: Int => Long,
-      check: (Source, Map[String, Long]) => Unit): Unit = {
+      check: (Source, Map[String, Long]) => Unit,
+      ss: classic.SparkSession = session,
+      numPartitions: Int = 1,
+      sustained: Boolean = false): Unit = {
     val batch = (0 until numRows).map(keys)
     val benchmark = new Benchmark(title, numRows, minNumIters = 3, output = output)
     val queries = mutable.LinkedHashMap.empty[Source, LookupQuery]
+    val times = mutable.Map.empty[Source, mutable.ArrayBuffer[Long]]
     val markerDirs = cases.map(c => c -> Utils.createTempDir()).toMap
     cases.foreach { source =>
       benchmark.addTimerCase(source.name) { timer =>
-        queries.getOrElseUpdate(source, new LookupQuery(source, markerDirs(source)))
-          .runBatch(batch, timer)
+        val elapsed = queries.getOrElseUpdate(source,
+          new LookupQuery(source, markerDirs(source), ss, numPartitions)).runBatch(batch, timer)
+        if (timer.iteration >= 0) times.getOrElseUpdate(source, mutable.ArrayBuffer()) += elapsed
       }
     }
     try {
       benchmark.run()
-      queries.foreach { case (source, query) =>
-        val metrics = query.joinMetrics
-        val forms = if (source.isPython) query.pythonForms else Set.empty[String]
-        report(s"  check ${source.name}: " +
-          metrics.toSeq.sortBy(_._1).map { case (k, v) => s"$k=$v" }.mkString(", ") +
-          (if (source.isPython) s", lookup yielded ${forms.mkString("/")}" else ""))
-        assert(metrics("numInputRows") == numRows, s"$title, ${source.name}: $metrics")
-        if (source.isPython && metrics("numOutputRows") > 0) {
-          val expected = if (source.options("form") == "batch") "RecordBatch" else "tuple"
-          assert(forms == Set(expected), s"$title, ${source.name}: yielded $forms")
+      if (sustained) {
+        report(s"Sustained throughput, over all timed micro-batches of $numRows rows:")
+        report("%-40s %12s %14s %16s".format("Case", "micro-batches", "rows/s", "vs no join"))
+        report("-" * 85)
+        val rates = cases.map { source =>
+          val t = times(source)
+          source -> numRows.toDouble * t.length / (t.sum / 1e9)
+        }.toMap
+        cases.foreach { source =>
+          val relative = rates.get(noJoin).map(base => "%.2fx".format(rates(source) / base))
+          report("%-40s %12d %14.0f %16s".format(
+            source.name, times(source).length, rates(source), relative.getOrElse("-")))
         }
-        check(source, metrics)
+      }
+      queries.foreach { case (source, query) =>
+        if (!source.isJoin) {
+          report(s"  check ${source.name}: numInputRows=${query.inputRows}")
+          assert(query.inputRows == numRows, s"$title, ${source.name}: ${query.inputRows} rows")
+        } else {
+          val metrics = query.joinMetrics
+          val forms = if (source.isPython) query.pythonForms else Set.empty[String]
+          val (maxRequest, workers) = if (source.isPython) query.pythonRequests else (0, 0)
+          report(s"  check ${source.name}: " +
+            metrics.toSeq.sortBy(_._1).map { case (k, v) => s"$k=$v" }.mkString(", ") +
+            (if (source.isPython) {
+              s", lookup yielded ${forms.mkString("/")}, largest request $maxRequest, " +
+                s"Python workers $workers"
+            } else ""))
+          assert(metrics("numInputRows") == numRows, s"$title, ${source.name}: $metrics")
+          if (source.isPython && metrics("numOutputRows") > 0) {
+            val expected = if (source.options("form") == "batch") "RecordBatch" else "tuple"
+            assert(forms == Set(expected), s"$title, ${source.name}: yielded $forms")
+          }
+          if (source.isPython) {
+            // No request exceeds the source's limit. With distinct keys, as in the sustained
+            // cases, the requests are full.
+            val full = math.min(source.options("maxRows").toInt, numRows / numPartitions)
+            assert(if (sustained) maxRequest == full else maxRequest <= full,
+              s"$title, ${source.name}: largest request $maxRequest")
+          }
+          check(source, metrics)
+        }
       }
       report("")
     } finally {
@@ -422,14 +505,184 @@ object PythonDataSourceLookupBenchmark extends SqlBasedBenchmark {
     }
   }
 
+  private def registerPythonSource(ss: classic.SparkSession): Unit =
+    ss.dataSource.registerPython(pythonSourceName,
+      createUserDefinedPythonDataSource(pythonSourceName, pythonSourceScript))
+
+  /**
+   * Runs `f` in a new session on `local[cores]`, with the pinned configurations, and with the
+   * lookups of Python data sources turned on in real-time mode. One JVM has one SparkContext, so
+   * it stops the session of the other groups first; the groups that use it run after them.
+   */
+  private def withSession[T](cores: Int)(f: classic.SparkSession => T): T = {
+    spark.stop()
+    SparkSession.getActiveSession.foreach(_.stop())
+    SparkSession.clearActiveSession()
+    SparkSession.clearDefaultSession()
+    val builder = SparkSession.builder()
+      .master(s"local[$cores]")
+      .appName(this.getClass.getCanonicalName)
+      .config(SQLConf.SHUFFLE_PARTITIONS.key, 1)
+      .config(UI_ENABLED.key, false)
+      .config(SQLConf.PYTHON_EXTERNAL_LOOKUP_REAL_TIME_MODE_ENABLED.key, true)
+    pinnedConfs.foreach { case (key, value) => builder.config(key, value) }
+    val ss = builder.getOrCreate().asInstanceOf[classic.SparkSession]
+    registerPythonSource(ss)
+    try f(ss) finally ss.stop()
+  }
+
+  /**
+   * The cost of the lookup join machinery itself, with sources that do no work: each returns no
+   * row or one generated row per key. The case without a join writes the same stream to the same
+   * sink, so the join's own cost, the Python round trip and the cost of a result row are each the
+   * difference of two cases. It runs on `local[N]` with a stream of N partitions, and so N
+   * concurrent readers, each with its own Python worker.
+   */
+  private def overheadBenchmark(): Unit = {
+    Seq(1, 4, 8).foreach { cores =>
+      withSession(cores) { ss =>
+        Seq(1, 100, 1000).foreach { maxRows =>
+          val rowsPerPartition = maxRows match {
+            case 1 => 4000
+            case 100 => 50000
+            case _ => 100000
+          }
+          val numRows = rowsPerPartition * cores
+          val cases = noJoin +: Seq(0, 1).flatMap { matches =>
+            sources(matches, maxRows).map { source =>
+              source.copy(name = source.name + (if (matches == 0) ", no match" else ", 1 match"))
+            }
+          }.sortBy(source => (source.format, source.options.get("form"), source.name))
+          throughput(
+            s"local[$cores], $cores partitions, maxParameterRowsPerRequest = $maxRows, " +
+              "distinct keys",
+            numRows, cases, _.toLong,
+            (source, metrics) => checkDistinctKeys(
+              numRows, maxRows, source.options("matches").toInt)(source, metrics),
+            ss, numPartitions = cores, sustained = true)
+        }
+      }
+    }
+  }
+
+  /**
+   * The latency in real-time mode, from a row becoming available at the source until its joined
+   * output reaches the sink, at a steady input rate below saturation. The source is a variant of
+   * `LowLatencyMemoryStream` whose reader asks for the next row every 20 microseconds while none
+   * is ready, instead of sleeping 10 ms, so the source's poll does not dominate. The case without
+   * a join measures the source, the real-time task and the sink alone.
+   */
+  private def realTimeLatencyBenchmark(): Unit = {
+    val rate = 500
+    val warmupRows = 1000
+    val measuredRows = 5000
+    withSession(cores = 2) { ss =>
+      report(s"Real-time mode, one stream row per request (the default), $rate rows/s: " +
+        s"latency of $measuredRows rows after $warmupRows, from the source to the sink, in " +
+        "microseconds:")
+      report("%-30s %10s %10s %10s %10s %10s".format("Source", "p50", "p95", "p99", "max", "mean"))
+      report("-" * 85)
+      (noJoin +: sources(matches = 1, maxRows = 1000)).foreach { source =>
+        val markerDir = Utils.createTempDir()
+        try {
+          val (latencies, maxRequest) =
+            realTimeLatencies(ss, source, markerDir, rate, warmupRows, measuredRows)
+          val sorted = latencies.sorted
+          def micros(nanos: Double): String = "%10.1f".format(nanos / 1000)
+          def percentile(p: Double): Double =
+            sorted(math.min(sorted.length - 1, (p * sorted.length).toInt)).toDouble
+          report("%-30s %s %s %s %s %s".format(source.name, micros(percentile(0.5)),
+            micros(percentile(0.95)), micros(percentile(0.99)), micros(sorted.last.toDouble),
+            micros(sorted.sum.toDouble / sorted.length)))
+          assert(sorted.length == measuredRows, s"${source.name}: ${sorted.length} rows")
+          if (source.isPython) {
+            assert(maxRequest == 1, s"${source.name}: largest request $maxRequest")
+          }
+        } finally {
+          Utils.deleteRecursively(markerDir)
+        }
+      }
+      report("(Each row's lookup is a request of one row to Python; for Python, the largest " +
+        "request was checked to be one row.)")
+      report("")
+    }
+  }
+
+  /**
+   * Runs a real-time query of the source, sends `warmupRows + measuredRows` rows at `rate` rows
+   * per second, one at a time, and returns the latency of each of the last `measuredRows`, with
+   * the largest request of the Python readers.
+   */
+  private def realTimeLatencies(
+      ss: classic.SparkSession,
+      source: Source,
+      markerDir: File,
+      rate: Int,
+      warmupRows: Int,
+      measuredRows: Int): (Array[Long], Int) = {
+    implicit val encoder: Encoder[(Long, Long)] =
+      Encoders.tuple(Encoders.scalaLong, Encoders.scalaLong)
+    val name = s"python_lookup_rtm_${queryCount.incrementAndGet()}"
+    val input = new PollingLowLatencyMemoryStream[(Long, Long)](ss)
+    val stream = input.toDF().toDF("key", "offered")
+    val joined = if (!source.isJoin) stream else {
+      val lookup = ss.read.format(source.format)
+        .options(source.options + ("markerDir" -> markerDir.getAbsolutePath)).load()
+      stream.join(lookup, stream("key") === lookup("id")).select(stream("key"), stream("offered"))
+    }
+    val received = RealTimeLatencySink.start(name)
+    val query = joined.as[(Long, Long)].writeStream
+      .outputMode("update")
+      .foreach(new RealTimeLatencyWriter(name))
+      .trigger(RealTimeTrigger.apply("300 seconds"))
+      .queryName(name)
+      .start()
+    def awaitRows(n: Int): Unit = {
+      val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(180)
+      while (received.size() < n) {
+        query.exception.foreach(e => throw e)
+        assert(System.nanoTime() < deadline, s"${source.name}: ${received.size()} of $n rows")
+        Thread.sleep(10)
+      }
+    }
+    try {
+      // A first row, alone, shows that the real-time batch runs, and starts its Python worker.
+      input.addData(Seq((0L, System.nanoTime())))
+      awaitRows(1)
+      val interval = TimeUnit.SECONDS.toNanos(1) / rate
+      val start = System.nanoTime()
+      (1 to warmupRows + measuredRows).foreach { i =>
+        val due = start + (i - 1) * interval
+        var now = System.nanoTime()
+        while (now < due) {
+          LockSupport.parkNanos(due - now)
+          now = System.nanoTime()
+        }
+        input.addData(Seq((i.toLong, System.nanoTime())))
+      }
+      awaitRows(warmupRows + measuredRows + 1)
+      val latencies = received.asScala.collect {
+        case (key, latency) if key > warmupRows => latency
+      }.toArray
+      val maxRequest = if (source.isPython) {
+        Option(markerDir.listFiles()).toSeq.flatten.filter(_.getName.startsWith("request-"))
+          .map(f => new String(Files.readAllBytes(f.toPath), StandardCharsets.UTF_8).trim.toInt)
+          .foldLeft(0)(math.max)
+      } else 0
+      (latencies, maxRequest)
+    } finally {
+      query.stop()
+      RealTimeLatencySink.stop(name)
+    }
+  }
+
   override def runBenchmarkSuite(mainArgs: Array[String]): Unit = {
     require(shouldTestPandasUDFs,
       "This benchmark needs Python with PySpark, pandas and PyArrow (PYSPARK_PYTHON or python3).")
     report(s"Python $pythonVer, pandas $pandasVer, PyArrow $pyarrowVer")
     report(s"Configurations: ${pinnedConfs.map { case (k, v) => s"$k=$v" }.mkString(", ")}")
     report("")
-    session.dataSource.registerPython(pythonSourceName,
-      createUserDefinedPythonDataSource(pythonSourceName, pythonSourceScript))
+    registerPythonSource(session)
     // The arguments, if any, name the groups to run.
     val groups = Seq(
       ("requestSize", "Throughput by request size", () => requestSizeBenchmark()),
@@ -437,7 +690,10 @@ object PythonDataSourceLookupBenchmark extends SqlBasedBenchmark {
       ("cardinality", "Throughput by key cardinality (lookup cache hits)",
         () => cardinalityBenchmark()),
       ("latency", "Latency of one-row requests", () => requestLatencyBenchmark()),
-      ("planning", "Driver planning time per micro-batch", () => planningBenchmark()))
+      ("planning", "Driver planning time per micro-batch", () => planningBenchmark()),
+      // These two run each case in a session of their own, so they run after the others.
+      ("realTime", "Latency in real-time mode, end to end", () => realTimeLatencyBenchmark()),
+      ("overhead", "Infrastructure overhead and throughput", () => overheadBenchmark()))
     val unknown = mainArgs.toSet -- groups.map(_._1)
     require(unknown.isEmpty, s"Unknown groups ${unknown.mkString(", ")}; the groups are " +
       groups.map(_._1).mkString(", "))
@@ -477,6 +733,96 @@ object PythonDataSourceLookupBenchmarkTasks {
       reader.close()
     }
   }
+}
+
+/**
+ * A `LowLatencyMemoryStream` of one partition whose reader asks the driver for the next row every
+ * 20 microseconds while none is ready, instead of sleeping 10 ms, so that a row's latency in
+ * real-time mode is not mostly the source's poll. Only for this benchmark, in local mode.
+ */
+class PollingLowLatencyMemoryStream[A: Encoder](sparkSession: SparkSession)
+  extends LowLatencyMemoryStream[A](
+    PollingLowLatencyMemoryStream.nextId(), sparkSession, numPartitions = 1) {
+  override def createReaderFactory(): PartitionReaderFactory = PollingLowLatencyReaderFactory
+}
+
+object PollingLowLatencyMemoryStream {
+  private val ids = new java.util.concurrent.atomic.AtomicInteger(1 << 20)
+  def nextId(): Int = ids.incrementAndGet()
+}
+
+object PollingLowLatencyReaderFactory extends PartitionReaderFactory {
+  override def createReader(partition: InputPartition): PartitionReader[InternalRow] =
+    new PollingLowLatencyReader(partition.asInstanceOf[LowLatencyMemoryStreamInputPartition])
+}
+
+/** The reader of `LowLatencyMemoryStream`, polling every 20 microseconds. */
+class PollingLowLatencyReader(partition: LowLatencyMemoryStreamInputPartition)
+  extends SupportsRealTimeRead[InternalRow] {
+  private val pollNanos = TimeUnit.MICROSECONDS.toNanos(20)
+  private val endpoint = RpcUtils.makeDriverRef(
+    partition.driverEndpointName,
+    partition.driverEndpointAddress.host,
+    partition.driverEndpointAddress.port,
+    SparkEnv.get.rpcEnv)
+  private var offset = partition.startOffset
+  private var current: Option[(InternalRow, Long)] = None
+
+  override def nextWithTimeout(
+      startTimeMs: java.lang.Long, timeoutMs: java.lang.Long): RecordStatus = {
+    current = fetch()
+    while (current.isEmpty) {
+      if (LowLatencyClock.getTimeMillis() - startTimeMs >= timeoutMs) {
+        return RecordStatus.newStatusWithoutArrivalTime(false)
+      }
+      LockSupport.parkNanos(pollNanos)
+      current = fetch()
+    }
+    offset += 1
+    RecordStatus.newStatusWithArrivalTimeMs(current.get._2)
+  }
+
+  override def next(): Boolean = {
+    current = fetch()
+    if (current.isDefined) offset += 1
+    current.isDefined
+  }
+
+  override def get(): InternalRow = current.get._1
+  override def close(): Unit = {}
+  override def getOffset: PartitionOffset =
+    ContinuousRecordPartitionOffset(partition.partition, offset)
+
+  private def fetch(): Option[(InternalRow, Long)] =
+    if (offset >= partition.endOffset) None else {
+      endpoint.askSync[Option[(InternalRow, Long)]](
+        GetRecord(ContinuousRecordPartitionOffset(partition.partition, offset)))
+    }
+}
+
+/** The latencies that the sink of a real-time query records, by query name, in local mode. */
+object RealTimeLatencySink {
+  private val received =
+    new java.util.concurrent.ConcurrentHashMap[String, ConcurrentLinkedQueue[(Long, Long)]]()
+
+  def start(name: String): ConcurrentLinkedQueue[(Long, Long)] = {
+    val rows = new ConcurrentLinkedQueue[(Long, Long)]()
+    received.put(name, rows)
+    rows
+  }
+
+  def stop(name: String): Unit = received.remove(name)
+
+  def add(name: String, key: Long, latency: Long): Unit =
+    Option(received.get(name)).foreach(_.add((key, latency)))
+}
+
+/** Records, for each `(key, offered)` row, the nanoseconds since it was offered to the source. */
+class RealTimeLatencyWriter(name: String) extends ForeachWriter[(Long, Long)] {
+  override def open(partitionId: Long, epochId: Long): Boolean = true
+  override def process(value: (Long, Long)): Unit =
+    RealTimeLatencySink.add(name, value._1, System.nanoTime() - value._2)
+  override def close(errorOrNull: Throwable): Unit = {}
 }
 
 /**
