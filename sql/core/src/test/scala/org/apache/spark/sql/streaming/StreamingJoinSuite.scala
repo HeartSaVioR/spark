@@ -1775,11 +1775,13 @@ abstract class StreamingOuterJoinBase extends StreamingJoinSuite {
     testStream(joined)(
       MultiAddData(leftInput, (1, 10))(rightInput, (2, 10)),
       CheckNewAnswer(),
-      // The watermark is now 10 s, so the left cutoff is 10 / 2 - 1 = 4 s. Counting leftTime
-      // once would put it at 10 s and evict the left row at 10 s, which still matches below.
+      // The watermark is now 10 s. Each of the three casts can drop up to a second, so the left
+      // cutoff is (10 - 3) / 2 - 1 = 2.5 s. Counting leftTime once would put it at 10 s and
+      // evict the left row at 10 s, which still matches below.
       MultiAddData(leftInput, (4, 12))(rightInput, (1, 15)),
       CheckNewAnswer(Row(1, 10, 15)),
-      // At a watermark of 60 s the cutoff is 29 s, so the unmatched left row is emitted.
+      // At a watermark of 60 s the cutoff is (60 - 3) / 2 - 1 = 27.5 s, so the unmatched left
+      // row is emitted.
       MultiAddData(leftInput, (5, 60))(rightInput, (6, 60)),
       CheckNewAnswer(Row(4, 12, null)))
   }
@@ -1802,10 +1804,11 @@ abstract class StreamingOuterJoinBase extends StreamingJoinSuite {
     testStream(joined)(
       MultiAddData(leftInput, (1, 12))(rightInput, (2, 12)),
       CheckNewAnswer(),
-      // The watermark is now 12 s, so the left cutoff is 2 * 12 - 20 - 1 = 3 s.
+      // The watermark is now 12 s. Each of the three casts can drop up to a second, so the left
+      // cutoff is 2 * 12 - 20 - 3 - 1 = 0 s.
       MultiAddData(leftInput, (4, 13))(rightInput, (1, 15)),
       CheckNewAnswer(Row(1, 12, 15)),
-      // At a watermark of 40 s the cutoff is 59 s: a later right row needs a left row above 60 s.
+      // At a watermark of 40 s the cutoff is 56 s: a later right row needs a left row above 60 s.
       MultiAddData(leftInput, (5, 40))(rightInput, (6, 40)),
       CheckNewAnswer(Row(4, 13, null), Row(5, 40, null)))
   }
@@ -3028,14 +3031,15 @@ abstract class StreamingLeftSemiJoinBase extends StreamingJoinSuite {
     testStream(joined)(
       MultiAddData(leftInput, (1, 10))(rightInput, (2, 10)),
       CheckNewAnswer(),
-      // The watermark is now 10 s, so the left cutoff is 10 / 2 - 1 = 4 s. Counting leftTime
-      // once would put it at 10 s and evict the left row at 10 s, which still matches below.
+      // The watermark is now 10 s. Each of the three casts can drop up to a second, so the left
+      // cutoff is (10 - 3) / 2 - 1 = 2.5 s. Counting leftTime once would put it at 10 s and
+      // evict the left row at 10 s, which still matches below.
       MultiAddData(leftInput, (4, 12))(rightInput, (1, 15)),
       CheckNewAnswer((1, 10)),
       // The matched left row leaves the state, and the left row at 12 s and both right rows
-      // stay. The cutoff of 12 / 2 - 1 = 5 s evicts nothing.
+      // stay. The cutoff of (12 - 3) / 2 - 1 = 3.5 s evicts nothing.
       assertNumStateRows(total = 3, updated = 4),
-      // At a watermark of 60 s the cutoff is 29 s, which evicts the left row at 12 s: the
+      // At a watermark of 60 s the cutoff is 27.5 s, which evicts the left row at 12 s: the
       // state holds the two new rows and both earlier right rows.
       MultiAddData(leftInput, (5, 60))(rightInput, (6, 60)),
       CheckNewAnswer(),
