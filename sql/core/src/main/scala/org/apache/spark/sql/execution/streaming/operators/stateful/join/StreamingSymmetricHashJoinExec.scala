@@ -347,23 +347,25 @@ case class StreamingSymmetricHashJoinExec(
   }
 
   /**
-   * Checks how [[StreamingJoinHelper.stateEviction]] evicts each input with its own watermark,
-   * in the first micro-batch of a run:
+   * Checks how [[StreamingJoinHelper.stateEviction]] evicts each input, in the first micro-batch
+   * of a run. For an input with its own watermark:
    *  - it fails a join that would never emit the unmatched rows of an input, because the
    *    condition bounds that input only through a column or expression that eviction does not
    *    accept, or only through conjuncts whose bound does not rise with the other input's
    *    watermark, which earlier versions took;
-   *  - it warns when such an input's unmatched rows are not emitted, as its state then grows
-   *    without limit;
+   *  - it warns when such an input's unmatched rows are not emitted and the condition bounds it
+   *    only through a column or expression that eviction does not accept, as its state then grows
+   *    without limit; an input bounded only by conjuncts whose bound does not rise keeps its
+   *    state without a warning, as in earlier versions;
    *  - an input that the condition does not bound at all, which the analysis accepts for one
    *    input of a full outer join, is not evicted and gets neither, as in earlier versions;
    *  - it warns when a restored checkpoint keeps the earlier eviction of an input by its event
    *    time with a cutoff solved through another column, which can miss matches; an input whose
    *    event time the condition bounds gets no warning, as that cutoff is then at or below the
-   *    event time's own one;
-   *  - it warns when an input without a watermark of its own, whose unmatched rows the join emits,
-   *    is never evicted although the other input has a watermark, as the join then never emits
-   *    those rows. The analysis accepts such a join, as earlier versions did.
+   *    event time's own one.
+   * For an input without a watermark of its own whose unmatched rows the join emits, it warns
+   * when eviction never removes the input's rows although the other input has a watermark, as
+   * the join then never emits them. The analysis accepts such a join, as earlier versions did.
    */
   private[sql] def checkStateEviction(): Unit = {
     Seq(LeftSide, RightSide).foreach { side =>
@@ -426,10 +428,13 @@ case class StreamingSymmetricHashJoinExec(
           stateEviction(side, evictionRules) == JoinStateEviction.NotEvicted) {
         // An input without a watermark of its own whose unmatched rows the join emits, and that
         // eviction never removes: the join never emits those rows.
+        // A new checkpoint gets the default value of every conf that the offset log restores.
         val newCheckpointEvicts = !evictionRules.legacyMode &&
-          stateEviction(side, evictionRules.copy(evictWithoutOwnWatermark = true)) !=
+          stateEviction(side, JoinEvictionRules.fromConf(new SQLConf)) !=
             JoinStateEviction.NotEvicted
-        val remedy = if (newCheckpointEvicts) {
+        val remedy = if (evictionRules.legacyMode) {
+          log"The legacy mode never evicts such an input, so add a watermark to that input."
+        } else if (newCheckpointEvicts) {
           log"The checkpoint keeps the earlier behavior, which never evicts such an input. " +
             log"Start the query from a new checkpoint to evict it."
         } else {

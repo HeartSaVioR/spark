@@ -4913,8 +4913,9 @@ object SQLConf {
         "families instead of four stores and is only supported with RocksDB. Version 4 optimizes " +
         "watermark-based eviction, also using a single state store with virtual " +
         "column families and only supported with RocksDB. With version 4, an input that the join " +
-        "evicts by a TIMESTAMP column other than its event time scans its index from the " +
-        "beginning in every micro-batch. NOTE: version 1 is DEPRECATED and " +
+        "evicts by a TIMESTAMP column other than its event time, or an input without a watermark " +
+        "of its own, is evicted by a scan of its whole state in every micro-batch. NOTE: " +
+        "version 1 is DEPRECATED and " +
         "should not be explicitly set by users.")
       .version("3.0.0")
       .intConf
@@ -5034,8 +5035,11 @@ object SQLConf {
       .doc("When true, a stream-stream join never evicts the state of an input without a " +
         "watermark of its own and without a watermark in the join keys, as Spark 4.4 and " +
         "earlier do: its state grows without limit, and an outer join never emits its unmatched " +
-        "rows. When false, the join evicts such an input by a TIMESTAMP column of it that the " +
-        "join condition bounds by the other input's watermark. A new checkpoint records false. " +
+        "rows. When false, outside the legacy mode with a single global watermark, and with " +
+        "spark.sql.streaming.join.legacy.useAnySignCutoffs and " +
+        "spark.sql.streaming.join.legacy.countInexactCutoffTermsAsExact false too, the join " +
+        "evicts such an input by a TIMESTAMP column of it that the join condition bounds by the " +
+        "other input's watermark. A new checkpoint records false. " +
         "A checkpoint written before this conf existed restores true, so that a query " +
         "restarted from it keeps the eviction of its earlier version in every micro-batch, " +
         "until the query starts from a new checkpoint.")
