@@ -30,7 +30,7 @@ import org.apache.spark.sql.catalyst.parser.CatalystSqlParser
 import org.apache.spark.sql.catalyst.plans.logical.{EventTimeWatermark, Filter, LeafNode, Statistics}
 import org.apache.spark.sql.catalyst.util.DateTimeConstants.MICROS_PER_DAY
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.{CalendarIntervalType, DataType, DateType, DayTimeIntervalType, DecimalType, DoubleType, FloatType, IntegerType, LongType, MetadataBuilder, TimestampLTZNanosType, TimestampNTZType, TimestampType, YearMonthIntervalType}
+import org.apache.spark.sql.types.{CalendarIntervalType, DataType, DateType, DayTimeIntervalType, DecimalType, DoubleType, FloatType, IntegerType, LongType, Metadata, MetadataBuilder, TimestampLTZNanosType, TimestampNTZType, TimestampType, YearMonthIntervalType}
 import org.apache.spark.unsafe.types.CalendarInterval
 
 class StreamingJoinHelperSuite extends AnalysisTest {
@@ -413,7 +413,8 @@ class StreamingJoinHelperSuite extends AnalysisTest {
       evictByOppositeKey = true, inexactTermsAsExact = false, seesThroughUnixTimeFunctions = true,
       wholeInputFallback = false)
     // The rules that a checkpoint of an earlier version restores.
-    val withoutFix = defaultRules.copy(evictByBoundedColumn = false, wholeInputFallback = true)
+    val withoutFix = defaultRules.copy(evictByBoundedColumn = false, wholeInputFallback = true,
+      evictByOppositeKey = false)
     def eviction(
         condition: Expression,
         rules: JoinEvictionRules,
@@ -882,7 +883,8 @@ class StreamingJoinHelperSuite extends AnalysisTest {
     val rules = JoinEvictionRules.fromConf(new SQLConf)
     def ordinal(forLeftInput: Boolean, leftKeys: Seq[Expression], rightKeys: Seq[Expression],
         rules: JoinEvictionRules = rules): Option[Int] =
-      StreamingJoinHelper.stateKeyOrdinalForWatermark(forLeftInput, leftKeys, rightKeys, rules)
+      StreamingJoinHelper.stateKeyOrdinalForWatermark(forLeftInput, leftKeys, rightKeys,
+        rightKeys.collect { case a: Attribute => a }, rules)
     assert(ordinal(forLeftInput = true, Seq(la, lb), Seq(ra, rb)) === Some(1))
     assert(ordinal(forLeftInput = false, Seq(la, lb), Seq(ra, rb)) === Some(0))
     // Without a watermarked key of the other input, both inputs use the first watermarked key of
@@ -895,5 +897,15 @@ class StreamingJoinHelperSuite extends AnalysisTest {
         assert(ordinal(forLeftInput, Seq(la, lb), Seq(ra, rb), r) === Some(0))
       }
     }
+    // The watermark comes from the right input's output, which late-row filtering compares, not
+    // from the key's reference. A reference that carries a watermark that its column does not
+    // have is skipped, and one that lacks the watermark of its column counts.
+    val rc = AttributeReference("rc", TimestampType)()
+    val staleRc = rc.withMetadata(watermark)
+    assert(StreamingJoinHelper.stateKeyOrdinalForWatermark(true, Seq(lb, la), Seq(staleRc, rb),
+      Seq(rc, rb), rules) === Some(1))
+    val bareRb = rb.withMetadata(Metadata.empty)
+    assert(StreamingJoinHelper.stateKeyOrdinalForWatermark(true, Seq(la, lb), Seq(ra, bareRb),
+      Seq(ra, rb), rules) === Some(1))
   }
 }
