@@ -25,7 +25,7 @@ import org.apache.spark.sql.catalyst.expressions.{AttributeReference, AttributeS
 import org.apache.spark.sql.catalyst.plans.logical.EventTimeWatermark
 import org.apache.spark.sql.execution.LocalTableScanExec
 import org.apache.spark.sql.execution.streaming.operators.stateful.join.StreamingSymmetricHashJoinHelper
-import org.apache.spark.sql.execution.streaming.operators.stateful.join.StreamingSymmetricHashJoinHelper.{JoinConditionSplitPredicates, JoinStateKeyWatermarkPredicate, JoinStateValueWatermarkPredicate}
+import org.apache.spark.sql.execution.streaming.operators.stateful.join.StreamingSymmetricHashJoinHelper.{JoinConditionSplitPredicates, JoinStateKeyWatermarkPredicate, JoinStateValueWatermarkPredicate, LeftSide}
 import org.apache.spark.sql.execution.streaming.state.StreamingJoinOperatorProperties
 import org.apache.spark.sql.types._
 import org.apache.spark.unsafe.types.CalendarInterval
@@ -287,6 +287,28 @@ class StreamingSymmetricHashJoinHelperSuite extends StreamTest {
       """{"useVirtualColumnFamilies":true,"leftStateOrder":{"by":"column","ordinal":2}}""")
     assert(later.leftStateOrder.get.isInstanceOf[Unrecognized])
     assert(!orders.contains(later.leftStateOrder.get))
+  }
+
+  test("SPARK-62842: the state order error has a sub-condition for each checkpoint order") {
+    import StreamingSymmetricHashJoinHelper.JoinStateOrder._
+    val query = ByEventTime(2)("`lt2`")
+    val later = fromJson(org.json4s.jackson.JsonMethods.parse("""{"by":"column","ordinal":2}"""))
+    Seq(
+      ByKey(1)("`lw`") -> ("JOIN_KEY",
+        Map("checkpointOrderBy" -> "`lw`", "checkpointOrderPosition" -> "2")),
+      ByEventTime(1)("`lt1`") -> ("EVENT_TIME",
+        Map("checkpointOrderBy" -> "`lt1`", "checkpointOrderPosition" -> "2")),
+      Unordered -> ("RANDOM_BUCKETS", Map.empty[String, String]),
+      later -> ("UNRECOGNIZED", Map("checkpointRecord" -> """{"by":"column","ordinal":2}"""))
+    ).foreach { case (stored, (subClass, storedParams)) =>
+      val e = changedError(LeftSide, stored, query)
+      checkError(
+        e,
+        condition = s"STREAM_STREAM_JOIN_STATE_ORDER_CHANGED.$subClass",
+        parameters = Map("side" -> "left", "queryOrderKind" -> "EVENT_TIME",
+          "queryOrderBy" -> "`lt2`", "queryOrderPosition" -> "3") ++ storedParams)
+      assert(!e.getMessage.contains("<"), e.getMessage)
+    }
   }
 
   private val watermarked =
