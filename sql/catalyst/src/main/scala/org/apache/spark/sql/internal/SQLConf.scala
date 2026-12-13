@@ -4976,9 +4976,12 @@ object SQLConf {
       .doc("When true, a streaming query in which an operator that drops late rows follows a " +
         "stream-stream join, and the operator's event time can come from an input of the join " +
         "that has a watermark but no state cutoff on that event time, only logs a warning " +
-        "instead of failing. Such an input is never evicted: the join keys have no watermark, " +
-        "and either no range condition bounds it by the other input's watermark or its event " +
-        "time is only inside a struct, array or map column. Such a query can drop joined rows " +
+        "instead of failing. The join keys of such an input have no watermark, and one of the " +
+        "following holds: the join never evicts the input, as no range condition bounds it by " +
+        "the other input's watermark; the join evicts the input only by another column, which " +
+        "the condition bounds, so its state keeps rows of any event time; or the input's event " +
+        "time is only inside a struct, array or map column, which eviction does not use. Such " +
+        "a query can drop joined rows " +
         "as late. Whatever this conf's value, an input evicted by a watermarked join key is " +
         "not checked: when that key is the input's event-time column plus one constant that " +
         "moves it forward, the join's output watermark accounts for the shift, and other keys " +
