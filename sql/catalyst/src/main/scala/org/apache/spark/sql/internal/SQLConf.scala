@@ -4983,20 +4983,19 @@ object SQLConf {
         "stream-stream join, and the operator's event time can come from an input of the join " +
         "that has a watermark but no state cutoff on that event time, only logs a warning " +
         "instead of failing. The join keys of such an input have no watermark, and one of the " +
-        "following holds: the join never evicts the input, as no range condition bounds it by " +
-        "the other input's watermark; the join evicts the input only by another column, which " +
-        "the condition bounds, so its state keeps rows of any event time; or the input's event " +
-        "time is only inside a struct, array or map column, which eviction does not use. Such " +
-        "a query can drop joined rows " +
-        "as late. Whatever this conf's value, an input evicted by a watermarked join key is " +
-        "not checked: when that key is the input's event-time column plus one constant that " +
-        "moves it forward, the join's output watermark accounts for the shift, and other keys " +
-        "are not checked yet. For a checkpoint that keeps the join reporting the watermark " +
-        "itself for such a key, the check logs a warning that says to start the query from a " +
-        "new checkpoint location. The checkpoint " +
-        "records the session value, false by default, and pins it across restarts. A checkpoint " +
-        "written before this conf existed restores true, so that a query restarted from it " +
-        "keeps running.")
+        "following holds: the join never evicts the input, as no range condition gives it a " +
+        "cutoff from the other input's watermark; the join evicts the input only by another " +
+        "column, which the condition bounds, so its state keeps rows of any event time; or the " +
+        "input's event time is only inside a struct, array or map column, which eviction does " +
+        "not use. Such a query can drop joined rows as late. Whatever this conf's value, an " +
+        "input evicted by a watermarked join key is not checked: when that key is the input's " +
+        "event-time column plus one constant that moves it forward, the join's output watermark " +
+        "accounts for the shift, and other keys are not checked yet. For a checkpoint that " +
+        "keeps the join reporting the watermark itself for such a key, the check logs a warning " +
+        "that says to start the query from a new checkpoint location. The checkpoint records " +
+        "the session value, false by default, and pins it across restarts. A checkpoint written " +
+        "before this conf existed restores true, so that a query restarted from it keeps " +
+        "running.")
       .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .booleanConf
