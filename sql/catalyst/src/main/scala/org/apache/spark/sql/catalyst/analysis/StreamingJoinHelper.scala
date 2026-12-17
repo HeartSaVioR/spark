@@ -51,10 +51,6 @@ import org.apache.spark.unsafe.types.CalendarInterval
  *                             checkpoint keeps, turns it off: such a checkpoint keeps the earlier
  *                             eviction in every batch, so that a batch that it runs again evicts
  *                             what its first attempt evicted.
- * @param evictByCast with `evictByBoundedColumn`, a column cast to TIMESTAMP can be the one that
- *                    evicts; `spark.sql.streaming.join.legacy.ignoreCastBounds`, which a restored
- *                    checkpoint keeps, turns it off, so that such a checkpoint keeps the eviction
- *                    of its earlier version.
  * @param evictByOppositeKey with a watermark in the equality keys, the left input is evicted by
  *                           the first watermarked key of the right input, see
  *                           [[StreamingJoinHelper.stateKeyOrdinalForWatermark]].
@@ -87,7 +83,6 @@ import org.apache.spark.unsafe.types.CalendarInterval
 case class JoinEvictionRules(
     legacyMode: Boolean,
     evictByBoundedColumn: Boolean,
-    evictByCast: Boolean,
     evictByOppositeKey: Boolean,
     inexactTermsAsExact: Boolean,
     seesThroughUnixTimeFunctions: Boolean,
@@ -102,9 +97,9 @@ case class JoinEvictionRules(
 object JoinEvictionRules {
   /** The rules of Spark 4.4 and earlier. */
   val legacy: JoinEvictionRules = JoinEvictionRules(legacyMode = true,
-    evictByBoundedColumn = false, evictByCast = false, evictByOppositeKey = false,
-    inexactTermsAsExact = true, seesThroughUnixTimeFunctions = false, wholeInputFallback = true,
-    anySignCutoffs = true, evictWithoutOwnWatermark = false)
+    evictByBoundedColumn = false, evictByOppositeKey = false, inexactTermsAsExact = true,
+    seesThroughUnixTimeFunctions = false, wholeInputFallback = true, anySignCutoffs = true,
+    evictWithoutOwnWatermark = false)
 
   /** The rules of a join, from the confs that the checkpoint restores. */
   def fromConf(conf: SQLConf): JoinEvictionRules = {
@@ -113,7 +108,6 @@ object JoinEvictionRules {
     JoinEvictionRules(
       legacyMode = legacyMode,
       evictByBoundedColumn = !legacyMode && !restoredEviction,
-      evictByCast = !conf.getConf(SQLConf.STREAMING_JOIN_LEGACY_IGNORE_CAST_BOUNDS),
       evictByOppositeKey = !legacyMode &&
         !conf.getConf(SQLConf.STREAMING_JOIN_LEGACY_EVICT_BOTH_INPUTS_BY_SHARED_KEY),
       inexactTermsAsExact =
@@ -739,7 +733,6 @@ object StreamingJoinHelper extends PredicateHelper with Logging {
    * tried in the order a traversal of the condition finds them, not in input order. Each column
    * is solved on its own, so the cutoff applies to the column that the condition bounds. A cast
    * is returned as it is in the condition, so eviction evaluates it with the same time zone.
-   * Without `evictByCast`, see [[JoinEvictionRules]], no cast is tried.
    */
   def getStateValueWatermarkColumn(
       inputAttributes: Seq[Attribute],
@@ -748,8 +741,7 @@ object StreamingJoinHelper extends PredicateHelper with Logging {
       eventWatermark: Option[Long],
       inexactTermsAsExact: Boolean,
       seesThroughUnixTimeFunctions: Boolean,
-      cutoffConjuncts: CutoffConjuncts,
-      evictByCast: Boolean = true): Option[(Expression, Long)] = {
+      cutoffConjuncts: CutoffConjuncts): Option[(Expression, Long)] = {
     val eventTime = inputAttributes.find(_.metadata.contains(delayKey))
     val references = joinCondition.map(_.references).getOrElse(AttributeSet.empty)
     val candidates = eventTime.toSeq ++ inputAttributes.filter { a =>
@@ -758,9 +750,11 @@ object StreamingJoinHelper extends PredicateHelper with Logging {
     }
     // A cast that can fail on a malformed value is picked only in TRY mode, which the query text
     // sets, so the pick does not depend on the session conf; see castToTimestampCanFail.
-    // A cast that the condition holds twice, as in CAST(d AS TIMESTAMP) BETWEEN a AND b, is
-    // solved once. The condition is walked for casts only when no column gives a cutoff.
-    def casts: Seq[Expression] = joinCondition.filter(_ => evictByCast).toSeq.flatMap(_.collect {
+    // A cast that the condition holds twice, as in CAST(d AS TIMESTAMP) >= a AND
+    // CAST(d AS TIMESTAMP) <= b, is solved once. A cast that SQL BETWEEN tests is by default
+    // computed in a projection below the join, and the pick tries that column like any other
+    // TIMESTAMP column. The condition is walked for casts only when no column gives a cutoff.
+    def casts: Seq[Expression] = joinCondition.toSeq.flatMap(_.collect {
       case c @ Cast(a: Attribute, TimestampType, _, mode)
           if inputAttributes.exists(_.semanticEquals(a)) &&
             (mode == EvalMode.TRY || !castToTimestampCanFail(a.dataType)) => c
@@ -773,13 +767,14 @@ object StreamingJoinHelper extends PredicateHelper with Logging {
 
   /**
    * Whether a cast to TIMESTAMP from `dataType` can fail for a malformed value: from STRING,
-   * FLOAT, DOUBLE or VARIANT, which raises an error or gives NULL depending on the eval mode, and
-   * so on the session conf. Eviction would evaluate the cast on every row, and such a value has no
-   * direction to read it as, so the pick takes such a cast only in TRY mode, as `try_cast` writes
-   * it: there a malformed value gives NULL in the condition as in eviction, so the row can never
-   * match. An input that only such a cast in another mode bounds gets no cutoff through it. A cast
-   * from DATE or TIMESTAMP_NTZ fails only for a value beyond the TIMESTAMP range, which
-   * [[evictionValue]] handles.
+   * FLOAT or DOUBLE, which raises an error or gives NULL depending on the eval mode, and so on
+   * the session conf, or from VARIANT, which raises an error in every eval mode but TRY.
+   * Eviction would evaluate the cast on every row, and such a value has no direction to read it
+   * as, so the pick takes such a cast only in TRY mode, as `try_cast` writes it: there a malformed
+   * value gives NULL in the condition as in eviction, so the row can never match. An input that
+   * only such a cast in another mode bounds gets no cutoff through it. A cast from DATE or
+   * TIMESTAMP_NTZ fails only for a value beyond the TIMESTAMP range, which [[evictionValue]]
+   * handles.
    */
   def castToTimestampCanFail(dataType: DataType): Boolean = dataType match {
     case _: StringType | FloatType | DoubleType | _: VariantType => true
@@ -891,17 +886,16 @@ object StreamingJoinHelper extends PredicateHelper with Logging {
     val other = AttributeSet(otherInputAttributes)
     // The column, or the cast of a column, that the condition bounds by the other input's
     // watermark, as the pick of getStateValueWatermarkColumn gives it.
-    def byValue(evictByCast: Boolean): Option[ByValue] =
+    def byValue: Option[ByValue] =
       getStateValueWatermarkColumn(inputAttributes, other, joinCondition, anyWatermark,
-        rules.inexactTermsAsExact, rules.seesThroughUnixTimeFunctions, rules.cutoffConjuncts,
-        evictByCast)
+        rules.inexactTermsAsExact, rules.seesThroughUnixTimeFunctions, rules.cutoffConjuncts)
         .map(_._1).map {
           case c @ Cast(a: Attribute, _, _, _) =>
             ByValue(a, conditionBoundsColumn = true, cast = Some(c))
           case a: Attribute => ByValue(a, conditionBoundsColumn = true)
         }
     def bounded: Option[ByValue] =
-      if (rules.legacyMode || !rules.evictByBoundedColumn) None else byValue(rules.evictByCast)
+      if (rules.legacyMode || !rules.evictByBoundedColumn) None else byValue
     // An input without a watermark of its own is never late-filtered, but the other input's
     // watermark still bounds which of its rows a later row of the other input can match. That
     // other input is never evicted by a range condition: its cutoff would need a watermark on
@@ -911,7 +905,7 @@ object StreamingJoinHelper extends PredicateHelper with Logging {
     // this input that arrive late would silently miss the rows that the cutoff evicted.
     def withoutOwnWatermark: Option[ByValue] =
       if (eventTime.isDefined || rules.legacyMode || !rules.evictWithoutOwnWatermark) None else {
-        byValue(rules.evictByCast)
+        byValue
       }
     def wholeInput: Option[Attribute] = eventTime.filter { _ =>
       getStateValueWatermark(AttributeSet(inputAttributes), other, joinCondition,

@@ -499,9 +499,8 @@ class StreamingJoinHelperSuite extends AnalysisTest {
     val rightTime = AttributeReference("rightTime", TimestampType, metadata = metadata)()
     val left = Seq(leftTime, expiry, leftDate)
     val defaultRules = JoinEvictionRules(legacyMode = false, evictByBoundedColumn = true,
-      evictByCast = true, evictByOppositeKey = true, inexactTermsAsExact = false,
-      seesThroughUnixTimeFunctions = true, wholeInputFallback = false, anySignCutoffs = false,
-      evictWithoutOwnWatermark = true)
+      evictByOppositeKey = true, inexactTermsAsExact = false, seesThroughUnixTimeFunctions = true,
+      wholeInputFallback = false, anySignCutoffs = false, evictWithoutOwnWatermark = true)
     // The rules that a checkpoint of an earlier version restores.
     val withoutFix = defaultRules.copy(evictByBoundedColumn = false, wholeInputFallback = true,
       evictByOppositeKey = false)
@@ -579,9 +578,8 @@ class StreamingJoinHelperSuite extends AnalysisTest {
     val leftTime = AttributeReference("leftTime", TimestampType)()
     val leftDate = AttributeReference("leftDate", DateType)()
     val defaultRules = JoinEvictionRules(legacyMode = false, evictByBoundedColumn = true,
-      evictByCast = true, evictByOppositeKey = true, inexactTermsAsExact = false,
-      seesThroughUnixTimeFunctions = true, wholeInputFallback = false, anySignCutoffs = false,
-      evictWithoutOwnWatermark = true)
+      evictByOppositeKey = true, inexactTermsAsExact = false, seesThroughUnixTimeFunctions = true,
+      wholeInputFallback = false, anySignCutoffs = false, evictWithoutOwnWatermark = true)
     val rules = Seq(
       defaultRules,
       defaultRules.copy(evictByBoundedColumn = false, wholeInputFallback = true),
@@ -602,9 +600,8 @@ class StreamingJoinHelperSuite extends AnalysisTest {
 
   test("eviction rules from the confs") {
     val fixed = JoinEvictionRules(legacyMode = false, evictByBoundedColumn = true,
-      evictByCast = true, evictByOppositeKey = true, inexactTermsAsExact = false,
-      seesThroughUnixTimeFunctions = true, wholeInputFallback = false, anySignCutoffs = false,
-      evictWithoutOwnWatermark = true)
+      evictByOppositeKey = true, inexactTermsAsExact = false, seesThroughUnixTimeFunctions = true,
+      wholeInputFallback = false, anySignCutoffs = false, evictWithoutOwnWatermark = true)
     val earlier = fixed.copy(evictByBoundedColumn = false, wholeInputFallback = true)
     // The legacy mode keeps evicting both inputs by the shared key, and never evicts an input
     // without its own watermark.
@@ -633,9 +630,6 @@ class StreamingJoinHelperSuite extends AnalysisTest {
         SQLConf.STREAMING_JOIN_LEGACY_DERIVE_NO_CUTOFF_THROUGH_UNIX_TIME_FUNCTIONS.key -> "true") {
       assert(JoinEvictionRules.fromConf(SQLConf.get) ===
         fixed.copy(seesThroughUnixTimeFunctions = false))
-    }
-    withSQLConf(SQLConf.STREAMING_JOIN_LEGACY_IGNORE_CAST_BOUNDS.key -> "true") {
-      assert(JoinEvictionRules.fromConf(SQLConf.get) === fixed.copy(evictByCast = false))
     }
     withSQLConf(SQLConf.STREAMING_JOIN_LEGACY_EVICT_BOTH_INPUTS_BY_SHARED_KEY.key -> "true") {
       assert(JoinEvictionRules.fromConf(SQLConf.get) === fixed.copy(evictByOppositeKey = false))
