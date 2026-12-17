@@ -28,7 +28,7 @@ import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.analysis.{JoinEvictionRules, JoinStateEviction, StreamingJoinHelper}
 import org.apache.spark.sql.catalyst.analysis.WidenStatefulOpNullability
-import org.apache.spark.sql.catalyst.expressions.{Attribute, BoundReference, Expression, GenericInternalRow, IsNull, JoinedRow, LessThanOrEqual, Literal, Or, Predicate, UnsafeProjection, UnsafeRow}
+import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeSet, BoundReference, Expression, GenericInternalRow, IsNull, JoinedRow, LessThanOrEqual, Literal, Or, Predicate, UnsafeProjection, UnsafeRow}
 import org.apache.spark.sql.catalyst.planning.ExtractEquiJoinKeys
 import org.apache.spark.sql.catalyst.plans._
 import org.apache.spark.sql.catalyst.plans.logical.EventTimeWatermark
@@ -368,9 +368,10 @@ case class StreamingSymmetricHashJoinExec(
    *    condition bounds that input only through a column or expression that eviction does not
    *    accept, or only through conjuncts whose bound does not rise with the other input's
    *    watermark, which earlier versions took;
-   *  - it warns when such an input's unmatched rows are not emitted, as its state then grows
-   *    without limit: the condition bounds it only through a column or expression that eviction
-   *    does not accept, or only through conjuncts whose bound does not rise;
+   *  - it warns when such an input's unmatched rows are not emitted and the condition bounds it
+   *    only through a column or expression that eviction does not accept, as its state then grows
+   *    without limit; an input bounded only by conjuncts whose bound does not rise keeps its
+   *    state without a warning, as in earlier versions;
    *  - for an input that a new checkpoint evicts by a column cast to TIMESTAMP, which happens
    *    here only while `spark.sql.streaming.join.legacy.ignoreCastBounds` is true, the error and
    *    the warning say so instead, and give a new checkpoint as the remedy;
