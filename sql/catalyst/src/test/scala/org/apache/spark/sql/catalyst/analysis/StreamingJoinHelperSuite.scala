@@ -579,8 +579,9 @@ class StreamingJoinHelperSuite extends AnalysisTest {
     val leftTime = AttributeReference("leftTime", TimestampType)()
     val leftDate = AttributeReference("leftDate", DateType)()
     val defaultRules = JoinEvictionRules(legacyMode = false, evictByBoundedColumn = true,
-      inexactTermsAsExact = false, seesThroughUnixTimeFunctions = true, wholeInputFallback = false,
-      anySignCutoffs = false, evictWithoutOwnWatermark = true)
+      evictByCast = true, evictByOppositeKey = true, inexactTermsAsExact = false,
+      seesThroughUnixTimeFunctions = true, wholeInputFallback = false, anySignCutoffs = false,
+      evictWithoutOwnWatermark = true)
     val rules = Seq(
       defaultRules,
       defaultRules.copy(evictByBoundedColumn = false, wholeInputFallback = true),
