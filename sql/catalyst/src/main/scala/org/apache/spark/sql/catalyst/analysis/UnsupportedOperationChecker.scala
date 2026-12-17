@@ -311,8 +311,8 @@ object UnsupportedOperationChecker extends Logging {
               Some(WithoutCutoff(side, "EVICTED_BY_ANOTHER_KEY",
                 Map("key" -> toSQLExpr(keys(i)))))
             case JoinStateEviction.ByKey(_) => None
-            case JoinStateEviction.ByValue(column, _) if hasEventTimeCol(column) => None
-            case JoinStateEviction.ByValue(column, _) =>
+            case JoinStateEviction.ByValue(column, _, _) if hasEventTimeCol(column) => None
+            case JoinStateEviction.ByValue(column, _, _) =>
               Some(WithoutCutoff(side, "EVICTED_BY_ANOTHER_COLUMN",
                 Map("column" -> QueryCompilationErrors.toSQLId(Seq(column.name)))))
             case JoinStateEviction.NotEvicted => Some(WithoutCutoff(side, "NO_CUTOFF"))
