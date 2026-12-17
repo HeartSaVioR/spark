@@ -4840,8 +4840,11 @@ object SQLConf {
         "NULL, as in batch joins: the row is not stored, and an outer join outputs it at once, " +
         "padded with NULLs, when it comes from a side the join preserves. Null-safe equality " +
         "still matches NULLs. When false, only a NULL in the watermarked key is skipped, and " +
-        "NULLs in the other equality keys match each other, as before Spark 4.5. The value is " +
-        "not recorded in the checkpoint, as the state layout does not depend on it.")
+        "NULLs in the other equality keys match each other, as before Spark 4.5, except that a " +
+        "left input that a new checkpoint evicts by the right input's watermarked key at " +
+        "another position also skips a NULL in its side of that key, see " +
+        "spark.sql.streaming.join.legacy.evictBothInputsBySharedKey. The value is not recorded " +
+        "in the checkpoint, as the state layout does not depend on it.")
       .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .booleanConf
@@ -4935,10 +4938,10 @@ object SQLConf {
         "families instead of four stores and is only supported with RocksDB. Version 4 optimizes " +
         "watermark-based eviction, also using a single state store with virtual " +
         "column families and only supported with RocksDB. With version 4, an input that the join " +
-        "evicts by a TIMESTAMP column other than its event time, or an input without a watermark " +
-        "of its own, is evicted by a scan of its whole state in every micro-batch. NOTE: " +
-        "version 1 is DEPRECATED and " +
-        "should not be explicitly set by users.")
+        "evicts by a TIMESTAMP column other than its event time, by a column cast to " +
+        "TIMESTAMP, or an input without a watermark of its own, is evicted by a scan of its " +
+        "whole state in every micro-batch. NOTE: version 1 is DEPRECATED and should not be " +
+        "explicitly set by users.")
       .version("3.0.0")
       .intConf
       .checkValue(v => Set(1, 2, 3, 4).contains(v), "Valid versions are 1, 2, 3, and 4")
@@ -5010,7 +5013,9 @@ object SQLConf {
         "as late. Whatever this conf's value, an input evicted by a watermarked join key is " +
         "not checked: when that key is the input's event-time column plus one constant that " +
         "moves it forward, the join's output watermark accounts for the shift, and other keys " +
-        "are not checked yet. For a checkpoint that keeps the join reporting the watermark " +
+        "are not checked yet, except a left input that a new checkpoint evicts by the right " +
+        "input's watermarked key at another position, which this conf also lowers to a " +
+        "warning. For a checkpoint that keeps the join reporting the watermark " +
         "itself for such a key, the check logs a warning that says to start the query from a " +
         "new checkpoint location. The checkpoint " +
         "records the session value, false by default, and pins it across restarts. A checkpoint " +
@@ -5025,12 +5030,51 @@ object SQLConf {
     buildConf("spark.sql.streaming.join.legacy.evictByEventTime")
       .internal()
       .doc("When true, a stream-stream join evicts the state of an input with its own watermark " +
-        "by its event time, with the cutoff of another TIMESTAMP column that the join condition " +
-        "bounds, as Spark 4.4 and earlier do. This can emit outer join rows too early and lose " +
-        "matches. A new checkpoint records false. A checkpoint written before this conf existed " +
-        "restores true, so that a query restarted from it keeps the eviction of its earlier " +
-        "version in every micro-batch, including one that it runs again after a failure, until " +
-        "the query starts from a new checkpoint.")
+        "by its event time, with the cutoff of another TIMESTAMP column, or of a column cast to " +
+        "TIMESTAMP, that the join condition bounds, as Spark 4.4 and earlier do. This can emit " +
+        "outer join rows too early and lose matches. A new checkpoint records false. A " +
+        "checkpoint written before this conf existed restores true, so that a query restarted " +
+        "from it keeps the eviction of its earlier version in every micro-batch, including one " +
+        "that it runs again after a failure, until the query starts from a new checkpoint.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
+      .booleanConf
+      .createWithDefault(false)
+
+  val STREAMING_JOIN_LEGACY_IGNORE_CAST_BOUNDS =
+    buildConf("spark.sql.streaming.join.legacy.ignoreCastBounds")
+      .internal()
+      .doc("When true, a stream-stream join does not evict the state of an input with its own " +
+        "watermark by a column cast to TIMESTAMP that the join condition bounds, such as " +
+        "CAST(leftDate AS TIMESTAMP). Such an input is then evicted as by versions without that " +
+        "eviction: by its event time when spark.sql.streaming.join.legacy.evictByEventTime is " +
+        "true or spark.sql.streaming.statefulOperator.allowMultiple is false, and otherwise not " +
+        "at all, so that an outer join that emits its unmatched rows fails at its first " +
+        "micro-batch and an inner or left semi join keeps its state. A new checkpoint records " +
+        "false. A checkpoint written before this conf existed restores true, " +
+        "so that a query restarted from it keeps the eviction of its earlier version in every " +
+        "micro-batch, until the query starts from a new checkpoint.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
+      .booleanConf
+      .createWithDefault(false)
+
+  val STREAMING_JOIN_LEGACY_EVICT_BOTH_INPUTS_BY_SHARED_KEY =
+    buildConf("spark.sql.streaming.join.legacy.evictBothInputsBySharedKey")
+      .internal()
+      .doc("When true, a stream-stream join with a watermark in its equality keys evicts the " +
+        "state of both inputs by the same equality key, the first that carries a watermark in " +
+        "the left keys, else in the right keys, as Spark 4.4 and earlier do. When the left key " +
+        "of that equality carries the watermark and the right key does not, the left input is " +
+        "then evicted by a key that the right input's later rows are not late-filtered on, so " +
+        "the join can lose matches. When false, the left input is evicted by the first key that " +
+        "carries a watermark in the right keys, if there is one, but keeps the shared key when " +
+        "its right key is that watermarked column or that column shifted forward, as eviction " +
+        "by it loses no match, and when no key carries a watermark. A new checkpoint records " +
+        "false. " +
+        "A checkpoint written before this conf existed restores true, so that a query restarted " +
+        "from it keeps the eviction of its earlier version in every micro-batch, until the " +
+        "query starts from a new checkpoint.")
       .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .booleanConf
