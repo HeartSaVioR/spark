@@ -468,7 +468,8 @@ case class StreamingSymmetricHashJoinExec(
         // eviction never removes: the join never emits those rows.
         // A new checkpoint gets the default value of every conf that the offset log restores.
         val newCheckpointEvicts = !evictionRules.legacyMode &&
-          defaultNewEviction(side) != JoinStateEviction.NotEvicted
+          stateEviction(side, JoinEvictionRules.fromConf(new SQLConf)) !=
+            JoinStateEviction.NotEvicted
         val remedy = if (evictionRules.legacyMode) {
           log"The legacy mode never evicts such an input, so add a watermark to that input."
         } else if (newCheckpointEvicts) {

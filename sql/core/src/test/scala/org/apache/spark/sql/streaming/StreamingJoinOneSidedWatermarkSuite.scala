@@ -429,6 +429,7 @@ class StreamingJoinOneSidedWatermarkSuite extends StateStoreMetricsTest {
             CheckAnswer(),
             // The right watermark passes the day of the left row plus a day.
             AddData(rightInput, (9, 400000L)),
+            CheckAnswer(),
             AddData(rightInput, (9, 400001L)),
             CheckAnswer(expected: _*))
         }
