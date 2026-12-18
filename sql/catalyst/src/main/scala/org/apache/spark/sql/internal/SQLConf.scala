@@ -4077,6 +4077,19 @@ object SQLConf {
       .booleanConf
       .createWithDefault(true)
 
+  val INSERT_VARIANT_CANONICALIZATION_ENABLED =
+    buildConf("spark.sql.optimizer.insertVariantCanonicalization.enabled")
+      .internal()
+      .doc("When true, the optimizer wraps Variant values in CanonicalizeVariant wherever they " +
+        "are compared by value or hashed: equality predicates and join conditions, IN lists and " +
+        "subqueries, set operations, grouping, distinct, deduplication and partitioning keys, " +
+        "and equality-based aggregates such as collect_set, so equal Variants share one binary " +
+        "representation. When false, Variants are compared by their stored bytes.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
+      .booleanConf
+      .createWithDefault(true)
+
   val OPTIMIZE_EXPAND_RATIO =
     buildConf("spark.sql.optimizer.optimizeExpandRatio")
       .internal()
@@ -4940,8 +4953,9 @@ object SQLConf {
         "column families and only supported with RocksDB. With version 4, an input that the join " +
         "evicts by a TIMESTAMP column other than its event time, by a column cast to " +
         "TIMESTAMP, or an input without a watermark of its own, is evicted by a scan of its " +
-        "whole state in every micro-batch. NOTE: version 1 is DEPRECATED and should not be " +
-        "explicitly set by users.")
+        "whole state in every micro-batch, and so is a left input that a new checkpoint evicts " +
+        "by the right input's watermarked key at another position. NOTE: version 1 is " +
+        "DEPRECATED and should not be explicitly set by users.")
       .version("3.0.0")
       .intConf
       .checkValue(v => Set(1, 2, 3, 4).contains(v), "Valid versions are 1, 2, 3, and 4")
@@ -5018,9 +5032,10 @@ object SQLConf {
         "moves it forward, the join's output watermark accounts for the shift, and other keys " +
         "are not checked yet, except a left input that a new checkpoint evicts by the right " +
         "input's watermarked key at another position, which this conf also lowers to a " +
-        "warning. For a checkpoint that keeps the join reporting the watermark " +
-        "itself for such a key, the check logs a warning that says to start the query from a " +
-        "new checkpoint location. The checkpoint " +
+        "warning. For a checkpoint that keeps the join reporting the watermark itself for a " +
+        "key that is the input's event-time column plus one constant that moves it forward, the " +
+        "check logs a warning that says to start the query from a new checkpoint location. The " +
+        "checkpoint " +
         "records the session value, false by default, and pins it across restarts. A checkpoint " +
         "written before this conf existed restores true, so that a query restarted from it " +
         "keeps running.")
@@ -5049,14 +5064,16 @@ object SQLConf {
       .internal()
       .doc("When true, a stream-stream join with a watermark in its equality keys evicts the " +
         "state of both inputs by the same equality key, the first that carries a watermark in " +
-        "the left keys, else in the right keys, as Spark 4.4 and earlier do. When the left key " +
-        "of that equality carries the watermark and the right key does not, the left input is " +
-        "then evicted by a key that the right input's later rows are not late-filtered on, so " +
-        "the join can lose matches. When false, the left input is evicted by the first key that " +
-        "carries a watermark in the right keys, if there is one, but keeps the shared key when " +
-        "its right key is that watermarked column or that column shifted forward, as eviction " +
-        "by it loses no match, and when no key carries a watermark. A new checkpoint records " +
-        "false. " +
+        "the left keys, else in the right keys, as Spark 4.4 and earlier do. When the right key " +
+        "of that equality is neither the right input's watermarked column nor that column " +
+        "shifted forward, while another right key is that column, the left input is then " +
+        "evicted by a key that the right input's later rows are not late-filtered on, so the " +
+        "join can lose matches. When false, the left input keeps the shared key when the right " +
+        "key there is the right input's watermarked column or that column shifted forward, as " +
+        "eviction by it then loses no match, and otherwise moves to the first right key that is " +
+        "that column. Without a key reference that carries a watermark, no key is shared, and " +
+        "the left input keeps the earlier eviction, by a range condition or none. A new " +
+        "checkpoint records false. " +
         "A checkpoint written before this conf existed restores true, so that a query restarted " +
         "from it keeps the eviction of its earlier version in every micro-batch, until the " +
         "query starts from a new checkpoint.")
@@ -11483,6 +11500,9 @@ class SQLConf extends Serializable with Logging with SqlApiConf {
   def exchangeReuseEnabled: Boolean = getConf(EXCHANGE_REUSE_ENABLED)
 
   def subqueryReuseEnabled: Boolean = getConf(SUBQUERY_REUSE_ENABLED)
+
+  def insertVariantCanonicalizationEnabled: Boolean =
+    getConf(INSERT_VARIANT_CANONICALIZATION_ENABLED)
 
   def rewriteCountDistinctConditionalEnabled: Boolean =
     getConf(REWRITE_COUNT_DISTINCT_CONDITIONAL_ENABLED)
