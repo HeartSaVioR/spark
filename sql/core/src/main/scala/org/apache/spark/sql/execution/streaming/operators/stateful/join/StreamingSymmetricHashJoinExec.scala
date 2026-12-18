@@ -414,7 +414,9 @@ case class StreamingSymmetricHashJoinExec(
           // input's watermark. With the rules of this run, no conjunct gives it a cutoff, also
           // over the whole input, so the join never emits its unmatched rows, and an input whose
           // unmatched rows the join does not emit is never evicted. The case above already took
-          // an input that a cutoff that rises evicts through another column.
+          // an input that a cutoff that rises evicts through another column. A run that keeps the
+          // any-sign cutoffs, as a restored checkpoint or the legacy mode does, evicts such an
+          // input by those cutoffs, so it gets no warning here although its state grows the same.
           case JoinStateEviction.NotEvicted
               if stateEviction(side, evictionRules.copy(
                 wholeInputFallback = true, anySignCutoffs = true)) !=
