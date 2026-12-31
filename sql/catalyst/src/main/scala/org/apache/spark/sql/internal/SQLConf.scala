@@ -8276,7 +8276,9 @@ object SQLConf {
         "stream-stream joins (STREAM_STREAM_JOIN_WATERMARK_DOES_NOT_BOUND_STATE) rejects " +
         "does not keep one join: the query fails. A query restarted from a checkpoint that " +
         "has a committed batch keeps the value that the checkpoint records, also with a " +
-        "real-time trigger. A streaming query " +
+        "real-time trigger. A real-time query restarted before its first commit deletes the " +
+        "uncommitted offset log entry, and its new first batch records the value of that " +
+        "entry. A streaming query " +
         "restarted from a checkpoint written before this flag existed reads it as false and " +
         "keeps the plan that " +
         s"${CAN_PUSH_STATEFUL_JOIN_THROUGH_STREAMING_UNION.key} gives it.")
