@@ -595,14 +595,15 @@ class MicroBatchExecution(
   /**
    * A new query splits a stream-stream left semi join over a streaming Union per Union child only
    * when the copies of the join's right input give the same rows, apart from the cases that
-   * `canCopyRightInput` lists, and when no Union input holds a stream-stream join, a static
-   * relation, also inside a subquery, or a streaming aggregation when the query allows a stateful
-   * join below one
+   * `canCopyRightInput` lists, and when no Union input holds a stream-stream join, or a streaming
+   * aggregation when the query allows a stateful join below one
    * (`canPushStatefulJoinThroughStreamingAggregate`), that the split semi join can be pushed
-   * through, and when the query does not let the optimizer prune a union input without data
-   * (`propagateEmptyRelationCanPruneStreamingUnionChildren`, which changes the number of joins in
-   * a micro-batch) (SPARK-62903). The query decides
-   * it once, from its analyzed plan, before the offset log records
+   * through, or reads no streaming relation, or, when the query allows a stateful join onto the
+   * static side of a stream-static join (`canPushStatefulJoinOntoStaticJoinSide`), reads a static
+   * relation, also inside a subquery, and when the query does not let the optimizer prune a
+   * union input without data (`propagateEmptyRelationCanPruneStreamingUnionChildren`, which
+   * changes the number of joins in a micro-batch) (SPARK-62903). The query decides it once, from
+   * its analyzed plan, before the offset log records
    * `canPushStatefulLeftSemiJoinThroughStreamingUnion`: in a micro-batch in which a source has no
    * data, the optimizer can remove operators of the right input before it splits the join, or move
    * the join below an aggregation, so a decision made in each micro-batch could change the number
@@ -632,11 +633,14 @@ class MicroBatchExecution(
         PushDownLeftSemiAntiJoin.hasStatefulLeftSemiJoinThatCannotBeSplit(
           InlineCTE(alwaysInline = true).apply(analyzedPlan),
           streamConf.getConf(SQLConf.CAN_PUSH_STATEFUL_JOIN_THROUGH_STREAMING_AGGREGATE),
-          streamConf.getConf(prune))) {
+          streamConf.getConf(prune),
+          streamConf.getConf(SQLConf.CAN_PUSH_STATEFUL_JOIN_ONTO_STATIC_JOIN_SIDE))) {
       logWarning(log"Setting ${MDC(CONFIG, split.key)} to false because a stream-stream left " +
         log"semi join over a streaming union can't be split safely: the copies of its right " +
-        log"input can give different rows, or a union input holds a stream-stream join, or a " +
-        log"static relation, also inside a subquery, or a streaming aggregation when " +
+        log"input can give different rows, or a union input holds a stream-stream join, or " +
+        log"reads no streaming relation, or reads a static relation, also inside a subquery, " +
+        log"when ${MDC(CONFIG, SQLConf.CAN_PUSH_STATEFUL_JOIN_ONTO_STATIC_JOIN_SIDE.key)} " +
+        log"is true, or holds a streaming aggregation when " +
         log"${MDC(CONFIG, aggregate.key)} is true, that a split " +
         log"join can be pushed through, or ${MDC(CONFIG, prune.key)} is true, which prunes " +
         log"a union input without data and so changes the joins between micro-batches. The " +

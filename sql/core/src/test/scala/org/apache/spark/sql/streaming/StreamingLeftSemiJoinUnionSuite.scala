@@ -98,10 +98,18 @@ class StreamingLeftSemiJoinUnionSuite extends StreamTest {
   private val lateByT1 = Batch(b = Seq((1, 150L, 400L)), r = Seq((1, 350L, 0L)))
   private val allBatches = warmup ++ Seq(lateByT1) ++ flush
 
-  private case class Run(rows: Seq[Row], joinsPerBatch: Seq[Int], statefulPerBatch: Seq[Int])
+  private case class Run(
+      rows: Seq[Row],
+      joinsPerBatch: Seq[Int],
+      statefulPerBatch: Seq[Int],
+      joinTypesPerBatch: Seq[Seq[String]] = Nil)
 
   private def streamingJoins(q: StreamExecution): Int =
     q.lastExecution.executedPlan.collect { case j: StreamingSymmetricHashJoinExec => j }.size
+
+  private def joinTypes(q: StreamExecution): Seq[String] =
+    q.lastExecution.executedPlan.collect { case j: StreamingSymmetricHashJoinExec => j }
+      .map(_.joinType.sql)
 
   private def statefulOperators(q: StreamExecution): Int =
     q.lastExecution.executedPlan.collect { case s: StateStoreWriter => s }.size
@@ -113,6 +121,7 @@ class StreamingLeftSemiJoinUnionSuite extends StreamTest {
       checkpoint: Option[String]): Run = {
     val joins = ArrayBuffer[Int]()
     val stateful = ArrayBuffer[Int]()
+    val types = ArrayBuffer[Seq[String]]()
     var rows = Seq.empty[Row]
     val actions = checkpoint.map(c => StartStream(checkpointLocation = c)).toSeq ++
       batches.flatMap { batch =>
@@ -124,13 +133,14 @@ class StreamingLeftSemiJoinUnionSuite extends StreamTest {
           Execute { q =>
             joins += streamingJoins(q)
             stateful += statefulOperators(q)
+            types += joinTypes(q)
           })
       } ++
       Seq(Execute { q => rows = q.sink.asInstanceOf[MemorySink].allData.toSeq }) ++
       checkpoint.map(_ => StopStream).toSeq
     testStream(query(inputs(streams.a.toDF(), streams.b.toDF(), streams.c.toDF(),
       streams.r.toDF())))(actions: _*)
-    Run(rows, joins.toSeq, stateful.toSeq)
+    Run(rows, joins.toSeq, stateful.toSeq, types.toSeq)
   }
 
   // The rows of the keys that the final micro-batches add, which match nothing, are left out.
@@ -735,6 +745,8 @@ class StreamingLeftSemiJoinUnionSuite extends StreamTest {
 
   private val aggregateKey = SQLConf.CAN_PUSH_STATEFUL_JOIN_THROUGH_STREAMING_AGGREGATE.key
 
+  private val staticSideKey = SQLConf.CAN_PUSH_STATEFUL_JOIN_ONTO_STATIC_JOIN_SIDE.key
+
   private val aggregations = (in: Inputs) => in("a").groupBy($"k", $"t1")
     .agg(count(lit(1)).as("n"))
     .union(in("b").groupBy($"k", $"t2").agg(count(lit(1)).as("n")))
@@ -861,9 +873,12 @@ class StreamingLeftSemiJoinUnionSuite extends StreamTest {
 
   // The right input r has the key 1 in each of three micro-batches, and a has the row for 1 in the
   // first one. A split semi join that moved onto the static side would output the static row in
-  // each of them, and the stream-stream join above it the row of a each time.
+  // each of them, and the stream-stream join above it the row of a each time (SPARK-63472). The
+  // condition reads the columns that the static side gives, the case in which the split semi join
+  // could move onto it.
   for (joinType <- Seq("inner", "left_outer")) {
-    test(s"a union input that is a stream-static $joinType join keeps one join") {
+    test(s"a union input that is a stream-static $joinType join is split, and the join stays " +
+        "above the static side") {
       val static = Seq((1, 100L)).toDF("sk", "sv")
         .select($"sk", timestamp_seconds($"sv").as("st"))
       val query = (in: Inputs) => {
@@ -876,17 +891,19 @@ class StreamingLeftSemiJoinUnionSuite extends StreamTest {
         Batch(a = Seq((1, 0L, 100L)), r = Seq((1, 100L, 0L))),
         Batch(r = Seq((1, 100L, 0L))),
         Batch(r = Seq((1, 100L, 0L))))
-      val result = newQuery(query, batches)
-      assert(result.joinsPerBatch.forall(_ == 1), result.joinsPerBatch)
-      assert(visible(result.rows) === batchAnswer(query, batches))
+      val result = checkSplit(query, batches, joins = 2)
       assert(visible(result.rows).size === 1, result.rows)
+      // A query that allows the push onto the static side keeps one join.
+      val legacy = newQuery(query, batches, staticSideKey -> "true")
+      assert(legacy.joinsPerBatch.forall(_ == 1), legacy.joinsPerBatch)
+      assert(visible(legacy.rows) === batchAnswer(query, batches))
     }
   }
 
   // A union input that reads a static table in a LATERAL subquery or a correlated scalar
   // subquery: each micro-batch's optimizer rewrites it into a join with the table, which the
-  // analyzed plan does not show as a join, so the split semi join could move onto the table
-  // and output its row in each micro-batch in which r has the key.
+  // analyzed plan does not show as a join. The split semi join is not pushed onto the table
+  // (SPARK-63472), so the join splits and outputs the row once.
   Seq(
     "a LATERAL subquery" ->
       """SELECT a_nw.k, l.st AS t1, a_nw.t2 FROM a_nw,
@@ -894,7 +911,7 @@ class StreamingLeftSemiJoinUnionSuite extends StreamTest {
     "a correlated scalar subquery" ->
       """SELECT a_nw.k, (SELECT max(st) FROM dim_v WHERE dim_v.sk = a_nw.k) AS t1, a_nw.t2
         |  FROM a_nw""").foreach { case (name, input) =>
-    test(s"a union input with $name over a static table keeps one join") {
+    test(s"a union input with $name over a static table is split") {
       Seq((1, 100L)).toDF("sk", "sv").select($"sk", timestamp_seconds($"sv").as("st"))
         .createOrReplaceTempView("dim_v")
       val query = (in: Inputs) => {
@@ -911,16 +928,17 @@ class StreamingLeftSemiJoinUnionSuite extends StreamTest {
         Batch(a = Seq((1, 0L, 100L)), r = Seq((1, 100L, 0L))),
         Batch(r = Seq((1, 100L, 0L))),
         Batch(r = Seq((1, 100L, 0L))))
-      val result = newQuery(query, batches)
-      assert(result.joinsPerBatch.forall(_ == 1), result.joinsPerBatch)
-      assert(visible(result.rows) === batchAnswer(query, batches))
+      val result = checkSplit(query, batches, joins = 2)
       assert(visible(result.rows).size === 1, result.rows)
+      val legacy = newQuery(query, batches, staticSideKey -> "true")
+      assert(legacy.joinsPerBatch.forall(_ == 1), legacy.joinsPerBatch)
+      assert(visible(legacy.rows) === batchAnswer(query, batches))
     }
   }
 
   test("a union of static tables outside the streaming union does not keep one join") {
-    // The static side of the stream-static join is a union of two tables. No input of the
-    // streaming union reads a static relation, so the query splits, as with one static table.
+    // The static side of the stream-static join is a union of two tables. It is not a streaming
+    // union input, so the query splits, as with one static table.
     val dimA = Seq(1).toDF("sk")
     val dimB = Seq(2).toDF("sk")
     val withUnion = (in: Inputs) => in("a").union(in("b"))
@@ -1230,6 +1248,182 @@ class StreamingLeftSemiJoinUnionSuite extends StreamTest {
       val result = newQuery(query, batches)
       assert(result.joinsPerBatch.forall(_ == 1), result.joinsPerBatch)
       assert(!visible(result.rows).exists(_.startsWith("[1,")), result.rows)
+    }
+  }
+
+  // SPARK-63472: a union input that reads a static relation is split, and the split semi join is
+  // not pushed onto the static side of a stream-static join, where it would be a stream-static
+  // join that outputs its rows again in every micro-batch. The matrix has the shape of the
+  // static relation in the input, and where the shaped input sits in the union (and so which
+  // watermark judges its rows: the first input's t1, or its own). In each cell, b's row
+  // `(1, t1 = 150, t2 = 400)` is late by t1 but on time by its own t2, and the query gives the
+  // batch answer, with a join per input in every micro-batch, also in one with no data for b.
+
+  private lazy val dimension = (1 to 20).map(k => (k, k.toLong)).toDF("sk", "sv")
+    .select($"sk", timestamp_seconds($"sv").as("st"))
+
+  // The union input over the input `name`, with the columns k, t1 and t2 of the input. A SQL shape
+  // reads the input as the view named `$in`, and the static table as `dim_v`.
+  private type Shape = (Inputs, String) => DataFrame
+
+  private def sqlShape(sql: String): Shape = (in, name) => {
+    val view = s"${name}_in"
+    in(name).createOrReplaceTempView(view)
+    spark.sql(sql.replace("$in", view))
+  }
+
+  private val staticShapes: Seq[(String, Shape)] = Seq(
+    "an inner join with a static table" -> ((in: Inputs, n: String) =>
+      in(n).join(dimension, $"k" === $"sk").select($"k", $"t1", $"t2")),
+    "an inner join with the static table on the left" -> ((in: Inputs, n: String) =>
+      dimension.join(in(n), $"k" === $"sk").select($"k", $"t1", $"t2")),
+    "a left outer join with a static table" -> ((in: Inputs, n: String) =>
+      in(n).join(dimension, $"k" === $"sk", "left_outer").select($"k", $"t1", $"t2")),
+    "a right outer join with the static table on the left" -> ((in: Inputs, n: String) =>
+      dimension.join(in(n), $"k" === $"sk", "right_outer").select($"k", $"t1", $"t2")),
+    "a left semi join with a static table" -> ((in: Inputs, n: String) =>
+      in(n).join(dimension, $"k" === $"sk", "left_semi")),
+    "a left anti join with a static table" -> ((in: Inputs, n: String) =>
+      in(n).join(dimension.filter($"sk" > 100), $"k" === $"sk", "left_anti")),
+    "a static join below the input's watermark" -> ((in: Inputs, n: String) =>
+      in(s"$n-").join(dimension, $"k" === $"sk", "left_outer").select($"k", $"t1", $"t2")
+        .withWatermark(if (n == "a") "t1" else "t2", "0 seconds")),
+    "an IN subquery" -> sqlShape(
+      "SELECT k, t1, t2 FROM $in WHERE k IN (SELECT sk FROM dim_v)"),
+    "a NOT IN subquery" -> sqlShape(
+      "SELECT k, t1, t2 FROM $in WHERE k NOT IN (SELECT sk FROM dim_v WHERE sk > 100)"),
+    "an EXISTS subquery" -> sqlShape(
+      "SELECT k, t1, t2 FROM $in WHERE EXISTS (SELECT 1 FROM dim_v WHERE dim_v.sk = $in.k)"),
+    "a NOT EXISTS subquery" -> sqlShape(
+      "SELECT k, t1, t2 FROM $in WHERE NOT EXISTS " +
+        "(SELECT 1 FROM dim_v WHERE dim_v.sk = $in.k + 1000)"),
+    "an uncorrelated scalar subquery" -> sqlShape(
+      "SELECT k, t1, t2 FROM $in WHERE k <= (SELECT max(sk) FROM dim_v)"),
+    "a correlated scalar subquery" -> sqlShape(
+      "SELECT k, t1, t2 FROM $in WHERE " +
+        "(SELECT max(sk) FROM dim_v WHERE dim_v.sk = $in.k) IS NOT NULL"),
+    "a LATERAL subquery" -> sqlShape(
+      "SELECT $in.k, $in.t1, $in.t2 FROM $in, " +
+        "LATERAL (SELECT sk FROM dim_v WHERE dim_v.sk = $in.k) l"))
+
+  // The union of a (the first input, whose t1 carries the watermark) and b, with `shape` on the
+  // input or inputs that `placement` names: "first", "second" or "both".
+  private def shapedQuery(shape: Shape, placement: String): Inputs => DataFrame = in => {
+    dimension.createOrReplaceTempView("dim_v")
+    val first = if (placement == "second") in("a") else shape(in, "a")
+    val second = if (placement == "first") in("b") else shape(in, "b")
+    first.union(second).join(in("r"), expr("k = rk AND rt < t2"), "left_semi")
+      .select($"k", $"t1".cast("long"), $"t2".cast("long"))
+  }
+
+  staticShapes.foreach { case (name, shape) =>
+    test(s"SPARK-63472: a union input with $name is split") {
+      withTempView("dim_v", "a_in", "b_in") {
+        Seq("second", "first", "both").foreach { placement =>
+          val result = checkSplit(shapedQuery(shape, placement), allBatches, joins = 2)
+          // The joins of the union are the only stateful operators.
+          assert(result.statefulPerBatch.forall(_ == 2), (placement, result.statefulPerBatch))
+          assert(visible(result.rows).contains("[1,150,400]"), (placement, result.rows))
+        }
+        // b has no data in the second micro-batch.
+        val noData = Seq(warmup.head, warmup(1).copy(b = Nil), lateByT1) ++ flush
+        checkSplit(shapedQuery(shape, "second"), noData, joins = 2)
+        // A query that allows the push onto the static side keeps one join, as before.
+        val query = shapedQuery(shape, "second")
+        val legacy = newQuery(query, allBatches, staticSideKey -> "true")
+        assert(legacy.joinsPerBatch.forall(_ == 1), legacy.joinsPerBatch)
+        assert(visible(legacy.rows).toSet.subsetOf(batchAnswer(query, allBatches).toSet),
+          legacy.rows)
+        assert(!visible(legacy.rows).contains("[1,150,400]"), legacy.rows)
+      }
+    }
+  }
+
+  private def recordedStaticSide(checkpoint: File): Option[String] = {
+    val offsetLog = new OffsetSeqLog(spark, new File(checkpoint, "offsets").getCanonicalPath)
+    offsetLog.getLatest().get._2.metadataOpt.get.conf.get(staticSideKey)
+  }
+
+  test("SPARK-63472: a restart from a checkpoint that predates the setting keeps its plan") {
+    withTempView("dim_v", "a_in", "b_in") {
+      // The query kept one join before: its union input joins a static table.
+      val query = shapedQuery(staticShapes.head._2, "second")
+      withTempDir { dir =>
+        val streams = Streams()
+        withBaseConfs(staticSideKey -> "true") {
+          val written = run(query, streams, warmup, Some(dir.getCanonicalPath))
+          assert(written.joinsPerBatch.forall(_ == 1), written.joinsPerBatch)
+          assert(written.statefulPerBatch.forall(_ == 1), written.statefulPerBatch)
+        }
+        assert(recordedSplit(dir) === Some("false"))
+        assert(recordedStaticSide(dir) === Some("true"))
+        // A checkpoint written before the setting existed has no entry for it.
+        removeConfFromOffsetLog(dir, staticSideKey, "true")
+        withBaseConfs() {
+          val restarted = run(query, streams, Seq(lateByT1) ++ flush, Some(dir.getCanonicalPath))
+          assert(restarted.joinsPerBatch.forall(_ == 1), restarted.joinsPerBatch)
+          assert(restarted.statefulPerBatch.forall(_ == 1), restarted.statefulPerBatch)
+          // One join judges b's row by a's watermark.
+          assert(!visible(restarted.rows).contains("[1,150,400]"), restarted.rows)
+        }
+        assert(recordedStaticSide(dir) === Some("true"))
+      }
+    }
+  }
+
+  test("SPARK-63472: a restart from a checkpoint that predates the setting keeps the split") {
+    // The query split before: no union input reads a static relation. Its plan has no static
+    // side to push onto, so the restart plans the same joins and finds b's row.
+    withTempDir { dir =>
+      val streams = Streams()
+      val query = semi("k = rk AND rt < t2") _
+      withBaseConfs() {
+        val written = run(query, streams, warmup, Some(dir.getCanonicalPath))
+        assert(written.joinsPerBatch.forall(_ == 2), written.joinsPerBatch)
+      }
+      // A new query records the setting as false, and the checkpoint of an older build has none.
+      assert(recordedStaticSide(dir) === Some("false"))
+      removeConfFromOffsetLog(dir, staticSideKey, "false")
+      withBaseConfs() {
+        val restarted = run(query, streams, Seq(lateByT1) ++ flush, Some(dir.getCanonicalPath))
+        assert(restarted.joinsPerBatch.forall(_ == 2), restarted.joinsPerBatch)
+        assert(visible(restarted.rows) === Seq("[1,150,400]"))
+      }
+    }
+  }
+
+  test("SPARK-63472: a stream-stream left semi join over a stream-static join stays above the " +
+      "static side, and an old checkpoint keeps its plan") {
+    // No union. r has the key 1 in each of three micro-batches, and a has the row for 1 in the
+    // first one. Pushed onto the static side, the semi join becomes `static LEFT SEMI r`, which
+    // keeps no state and outputs the static row in each micro-batch, and the stream-stream inner
+    // join with a above it outputs the row of a each time. Kept above the static side, the
+    // stream-stream semi join outputs the row once.
+    val static = Seq((1, 100L)).toDF("sk", "sv").select($"sk", timestamp_seconds($"sv").as("st"))
+    val query = (in: Inputs) => in("a-").join(static, $"k" === $"sk")
+      .select($"sk".as("k"), $"st".as("t1"), $"t2")
+      .join(in("r"), expr("k = rk AND t1 = rt"), "left_semi")
+      .select($"k", $"t1".cast("long"), $"t2".cast("long"))
+    val batches = Seq(
+      Batch(a = Seq((1, 0L, 100L)), r = Seq((1, 100L, 0L))),
+      Batch(r = Seq((1, 100L, 0L))),
+      Batch(r = Seq((1, 100L, 0L))))
+    val result = newQuery(query, batches)
+    assert(result.joinTypesPerBatch.forall(_ == Seq("LEFT SEMI")), result.joinTypesPerBatch)
+    assert(visible(result.rows) === batchAnswer(query, batches))
+    withTempDir { dir =>
+      val streams = Streams()
+      withBaseConfs(staticSideKey -> "true") {
+        val written = run(query, streams, batches.take(1), Some(dir.getCanonicalPath))
+        assert(written.joinTypesPerBatch.forall(_ == Seq("INNER")), written.joinTypesPerBatch)
+      }
+      removeConfFromOffsetLog(dir, staticSideKey, "true")
+      withBaseConfs() {
+        // The restart plans the join that the checkpoint has state for, an inner join.
+        val restarted = run(query, streams, batches.drop(1), Some(dir.getCanonicalPath))
+        assert(restarted.joinTypesPerBatch.forall(_ == Seq("INNER")), restarted.joinTypesPerBatch)
+      }
+      assert(recordedStaticSide(dir) === Some("true"))
     }
   }
 }

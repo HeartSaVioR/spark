@@ -8251,6 +8251,21 @@ object SQLConf {
       .booleanConf
       .createWithDefault(false)
 
+  val CAN_PUSH_STATEFUL_JOIN_ONTO_STATIC_JOIN_SIDE =
+    buildConf("spark.sql.optimizer.canPushStatefulJoinOntoStaticJoinSide")
+      .internal()
+      .doc("Allow PushLeftSemiLeftAntiThroughJoin to push a stream-stream left semi join below " +
+        "a stream-static join onto the static side, where the join becomes a stream-static " +
+        "join that keeps no state and outputs its rows again in every micro-batch in which " +
+        "the streaming side has their key. When false, the stream-stream join stays above the " +
+        "stream-static join and keeps its state. Batch joins and stream-static joins are " +
+        "pushed as before. This flag restores the prior behavior: a streaming query " +
+        "restarted from a checkpoint written before this flag existed reads it as true.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
+      .booleanConf
+      .createWithDefault(false)
+
   val CAN_PUSH_STATEFUL_LEFT_SEMI_JOIN_THROUGH_STREAMING_UNION =
     buildConf("spark.sql.optimizer.canPushStatefulLeftSemiJoinThroughStreamingUnion")
       .internal()
@@ -8261,8 +8276,10 @@ object SQLConf {
         "when the right input of such a join can give different rows in each copy that the " +
         "joins would read, apart from the cases that Spark 4.3 also lets differ, such as a " +
         "limit, a sample or an order-dependent aggregate, which record true, or when a Union " +
-        "input holds a stream-stream inner, left outer, right outer or full outer join, or a " +
-        "static relation, also inside a subquery such as a LATERAL subquery, or a grouped " +
+        "input holds a stream-stream inner, left outer, right outer or full outer join, or " +
+        "reads no streaming relation, or, while " +
+        s"${CAN_PUSH_STATEFUL_JOIN_ONTO_STATIC_JOIN_SIDE.key} is true, reads a static " +
+        "relation, also inside a subquery such as a LATERAL subquery, or a grouped " +
         "streaming aggregation, " +
         "including DISTINCT, while " +
         s"${CAN_PUSH_STATEFUL_JOIN_THROUGH_STREAMING_AGGREGATE.key} is true, or when " +

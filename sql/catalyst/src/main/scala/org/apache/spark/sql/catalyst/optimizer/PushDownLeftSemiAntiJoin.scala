@@ -149,9 +149,10 @@ object PushDownLeftSemiAntiJoin extends Rule[LogicalPlan]
     // return a Union in the plan of a micro-batch, and its number of children can differ between
     // micro-batches. The streaming query decides once, when it first starts, whether the copies of
     // the right input give the same rows, or differ only as in Spark 4.3, and whether a Union input
-    // holds a stream-stream join, a static relation, also in a subquery, such as a join with a
-    // streaming plan or a LATERAL subquery, or a streaming aggregation when the query allows a
-    // stateful join below one, that the split join would be pushed through, and whether the
+    // holds a stream-stream join, or a streaming aggregation when the query allows a stateful
+    // join below one, that the split join would be pushed through, or reads no streaming
+    // relation (and, for a query that allows a stateful join onto the static side of a
+    // stream-static join, reads a static relation, also in a subquery), and whether the
     // query lets the optimizer prune a union input without data, which changes the number of
     // joins (see [[hasStatefulLeftSemiJoinThatCannotBeSplit]]), and whether the output watermark
     // check of stream-stream joins accepts the plan that splits the join (see
@@ -257,15 +258,20 @@ object PushDownLeftSemiAntiJoin extends Rule[LogicalPlan]
    *    input's late rows, the output of the split semi join has no cutoff on that event time, and
    *    the query fails when its first micro-batch is planned
    *    (`STREAM_STREAM_JOIN_OUTPUT_WATERMARK_NO_CUTOFF`).
-   *  - a relation that is not streaming, also in the plan of a subquery expression: a join of a
-   *    streaming plan with a static one, of any type, a LATERAL subquery or a correlated scalar
-   *    subquery over a static plan. [[PushLeftSemiLeftAntiThroughJoin]] moves a split semi join
-   *    onto the static side when the semi join's condition reads only that side's columns, and
-   *    `static LEFT SEMI streaming` keeps no state and emits its rows again in every micro-batch
-   *    in which the streaming side has the key, so the stream-stream join that the join above it
-   *    becomes outputs the rows of the other side again. Each micro-batch's optimizer rewrites a
-   *    LATERAL subquery or a correlated scalar subquery into such a join, which the analyzed plan
-   *    does not show as a `Join`.
+   *  - an input that reads no streaming relation, such as a static table. Splitting would join it
+   *    as `static LEFT SEMI streaming`, which keeps no state and emits its rows again in every
+   *    micro-batch in which the right input has the key. An input that reads a streaming relation
+   *    is split, also when it joins a static relation, reads one in a subquery, or holds a
+   *    LATERAL subquery or a correlated scalar subquery over one:
+   *    [[PushLeftSemiLeftAntiThroughJoin]] does not push a stream-stream join onto the static
+   *    side of such a join, unless `canPushOntoStaticSide`, the value of
+   *    [[SQLConf.CAN_PUSH_STATEFUL_JOIN_ONTO_STATIC_JOIN_SIDE]] for the query, is true. Each
+   *    micro-batch's optimizer rewrites a LATERAL subquery or a correlated scalar subquery into
+   *    such a join, which the analyzed plan does not show as a `Join`, and an IN or EXISTS
+   *    subquery into a left semi, left anti or existence join, which the split semi join is not
+   *    pushed through. An uncorrelated scalar subquery never becomes a join. With
+   *    `canPushOntoStaticSide`, the split semi join could move onto the static side, so any input
+   *    that reads a static relation, also in the plan of a subquery expression, counts.
    *  - a streaming aggregation, only when `canPushThroughAggregate` is true, the value of
    *    [[SQLConf.CAN_PUSH_STATEFUL_JOIN_THROUGH_STREAMING_AGGREGATE]] for the query. The Aggregate
    *    case of this rule then pushes a join below an aggregate when the join can be planned as a
@@ -279,16 +285,10 @@ object PushDownLeftSemiAntiJoin extends Rule[LogicalPlan]
    */
   private def hasUnionInputThatCannotBeSplit(
       plan: LogicalPlan,
-      canPushThroughAggregate: Boolean): Boolean = plan.exists {
-    // TODO(SPARK-63472): Narrow the static relation case once PushLeftSemiLeftAntiThroughJoin no
-    // longer pushes a stream-stream left semi join onto a static side. Until then it keeps one
-    // join for every union input that reads a static relation, also for inputs whose static side
-    // the split semi join can never reach: an IN or EXISTS subquery, which becomes a left semi,
-    // left anti or existence join that the split semi join does not cross, an uncorrelated
-    // scalar subquery, which never becomes a join, and a stream-static left semi or anti join. A
-    // union input that reads no streaming relation still needs one join after that fix, as
-    // splitting would join it as `static LEFT SEMI streaming`, which repeats its rows.
-    case u: Union if u.isStreaming => u.children.exists(c => readsStaticRelation(c) || c.exists {
+      canPushThroughAggregate: Boolean,
+      canPushOntoStaticSide: Boolean): Boolean = plan.exists {
+    case u: Union if u.isStreaming => u.children.exists(c =>
+      (if (canPushOntoStaticSide) readsStaticRelation(c) else !c.isStreaming) || c.exists {
       // TODO(SPARK-63341): Drop this case, so that LeftSemiJoinSplitStartupCheck decides a union
       // input that holds a stream-stream join: when a new query starts, it runs the output
       // watermark check of the first micro-batch on the plan that splits the join, and keeps one
@@ -343,10 +343,11 @@ object PushDownLeftSemiAntiJoin extends Rule[LogicalPlan]
   /**
    * Whether `plan` has a stream-stream left semi join that a new query keeps as one join over a
    * streaming Union, because a split would not be safe: its right input fails
-   * [[canCopyRightInput]], or a Union input of its left side holds a stream-stream join, a static
-   * relation, also in a subquery, or a streaming aggregation when `canPushThroughAggregate` is
-   * true, that the split semi join can be pushed through (see
-   * [[hasUnionInputThatCannotBeSplit]]). A join whose left side has no
+   * [[canCopyRightInput]], or a Union input of its left side holds a stream-stream join, reads no
+   * streaming relation, or a streaming aggregation when `canPushThroughAggregate` is true, that
+   * the split semi join can be pushed through, or, when `canPushOntoStaticSide` is true, reads a
+   * static relation, also in a subquery (see [[hasUnionInputThatCannotBeSplit]]). A join whose
+   * left side has no
    * streaming Union has nothing to split, so its right input does not matter. When
    * `prunesEmptyUnionChildren` is true, the value of
    * [[SQLConf.PROPAGATE_EMPTY_RELATION_CAN_PRUNE_STREAMING_UNION_CHILDREN]] for the query,
@@ -358,10 +359,11 @@ object PushDownLeftSemiAntiJoin extends Rule[LogicalPlan]
   def hasStatefulLeftSemiJoinThatCannotBeSplit(
       plan: LogicalPlan,
       canPushThroughAggregate: Boolean,
-      prunesEmptyUnionChildren: Boolean): Boolean = plan.exists {
+      prunesEmptyUnionChildren: Boolean,
+      canPushOntoStaticSide: Boolean): Boolean = plan.exists {
     case j: Join => j.joinType == LeftSemi && j.isStateful && hasStreamingUnion(j.left) &&
       (prunesEmptyUnionChildren || !canCopyRightInput(j.right) ||
-        hasUnionInputThatCannotBeSplit(j.left, canPushThroughAggregate))
+        hasUnionInputThatCannotBeSplit(j.left, canPushThroughAggregate, canPushOntoStaticSide))
     case _ => false
   }
 
@@ -435,6 +437,13 @@ object PushDownLeftSemiAntiJoin extends Rule[LogicalPlan]
  *  3) LeftOuter
  *  4) RightOuter
  *
+ * A stream-stream join is not pushed onto a side that is not streaming, unless
+ * [[SQLConf.CAN_PUSH_STATEFUL_JOIN_ONTO_STATIC_JOIN_SIDE]] is true, which a query restarted from
+ * a checkpoint written before the setting existed reads: the pushed join would be a stream-static
+ * join, which keeps no state, and outputs its static rows again in every micro-batch in which the
+ * streaming input has their key, where the stream-stream join outputs them once (SPARK-63472). A
+ * batch join and a stream-static join are pushed as before.
+ *
  * TODO:
  * Currently this rule can push down the left semi or left anti joins to either
  * left or right leg of the child join. This matches the behaviour of `PushPredicateThroughJoin`
@@ -503,6 +512,14 @@ object PushLeftSemiLeftAntiThroughJoin extends Rule[LogicalPlan] with PredicateH
     }
   }
 
+  /**
+   * Whether `join`, a left semi or left anti join, can be pushed onto `branch`, an input of the
+   * join below it: a stream-stream join is not pushed onto a static one (SPARK-63472).
+   */
+  private def canPushOnto(join: Join, branch: LogicalPlan): Boolean =
+    !join.isStateful || branch.isStreaming ||
+      conf.getConf(SQLConf.CAN_PUSH_STATEFUL_JOIN_ONTO_STATIC_JOIN_SIDE)
+
   def apply(plan: LogicalPlan): LogicalPlan = plan.transformWithPruning(
     _.containsPattern(LEFT_SEMI_OR_ANTI_JOIN), ruleId) {
     // push LeftSemi/LeftAnti down into the join below
@@ -513,12 +530,14 @@ object PushLeftSemiLeftAntiThroughJoin extends Rule[LogicalPlan] with PredicateH
 
       action match {
         case PushdownDirection.TO_LEFT_BRANCH
-          if (childJoinType == LeftOuter || childJoinType.isInstanceOf[InnerLike]) =>
+          if (childJoinType == LeftOuter || childJoinType.isInstanceOf[InnerLike]) &&
+            canPushOnto(j, childLeft) =>
           // push down leftsemi/anti join to the left table
           val newLeft = Join(childLeft, right, joinType, joinCond, parentHint)
           Join(newLeft, childRight, childJoinType, childCondition, childHint)
         case PushdownDirection.TO_RIGHT_BRANCH
-          if (childJoinType == RightOuter || childJoinType.isInstanceOf[InnerLike]) =>
+          if (childJoinType == RightOuter || childJoinType.isInstanceOf[InnerLike]) &&
+            canPushOnto(j, childRight) =>
           // push down leftsemi/anti join to the right table
           val newRight = Join(childRight, right, joinType, joinCond, parentHint)
           Join(childLeft, newRight, childJoinType, childCondition, childHint)

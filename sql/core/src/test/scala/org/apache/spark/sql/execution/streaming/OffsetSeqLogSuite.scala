@@ -229,6 +229,21 @@ class OffsetSeqLogSuite extends SharedSparkSession {
       SQLConf.REMOVE_NOOP_UNION_CAN_REMOVE_STATEFUL_STREAMING_CHILDREN.key).contains("false"))
   }
 
+  test("SPARK-63472: old checkpoints push a stream-stream join onto the static side of a join") {
+    val (_, offsetSeq) = readFromResource("offset-log-version-2.1.0")
+    val metadata = offsetSeq.metadataOpt.get
+    val entry = SQLConf.CAN_PUSH_STATEFUL_JOIN_ONTO_STATIC_JOIN_SIDE
+    assert(!metadata.conf.contains(entry.key))
+    assert(OffsetSeqMetadata.readValue(metadata, entry).toBoolean)
+  }
+
+  test("SPARK-63472: new checkpoints keep a stream-stream join above the static side of a join") {
+    val metadata = OffsetSeqMetadata(
+      batchWatermarkMs = 0, batchTimestampMs = 0, spark.conf)
+    assert(metadata.conf.get(
+      SQLConf.CAN_PUSH_STATEFUL_JOIN_ONTO_STATIC_JOIN_SIDE.key).contains("false"))
+  }
+
   test("SPARK-62903: old checkpoints keep their plan of a left semi join over a union") {
     val (_, offsetSeq) = readFromResource("offset-log-version-2.1.0")
     val metadata = offsetSeq.metadataOpt.get
